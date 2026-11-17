@@ -19,6 +19,8 @@ from incident_core.trace import render_markdown, tracer
 _ENV = Environment(loader=FileSystemLoader(Path(__file__).parent), trim_blocks=True, lstrip_blocks=True)
 
 DETAILS = "details"
+# What state.json and the database's incidents.snapshot hold (used by approvals and the UI).
+SNAPSHOT_KEYS = ("incident_id", "event", "severity", "root_cause", "plan", "decisions", "executed", "status", "code_review")
 
 
 def incident_dir(cfg: dict, incident_id: str) -> Path:
@@ -98,6 +100,6 @@ def write_report(cfg: dict, pack, state: dict) -> dict:
     paths["review"].write_text("\n".join(review) + "\n")
 
     # Snapshot used by `agent-approve` (actions + decisions + event).
-    snapshot = {k: state.get(k) for k in ("incident_id", "event", "severity", "root_cause", "plan", "decisions", "executed", "status")}
+    snapshot = {k: state.get(k) for k in SNAPSHOT_KEYS}
     paths["state"].write_text(json.dumps(snapshot, indent=2, default=str))
     return {k: str(v) for k, v in paths.items()}

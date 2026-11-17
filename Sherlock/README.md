@@ -10,21 +10,22 @@ when the failure is clearly transient.
 
 ```
 dataflow-agent pipeline ──▶ Pub/Sub dfa-ingest-errors ──▶ Sherlock (df-agent) ──▶ actions/<job_id>/report.pdf + change.md
-                                                                   └──▶ BigQuery file_audit.agent_incidents
+                                                                   └──▶ IIM Postgres (UI, approvals, live monitor)
 ```
 
 ## Quick start
 ```bash
-cp .env.example .env    # names of the pipeline's GCP resources (already filled in for bigquerytarun)
+# from the repo root (Intelligent-Incident-Manager/): one Makefile for every part
+cp Sherlock/.env.example Sherlock/.env   # names of the pipeline's GCP resources (filled in for the shared bigquerytarun deployment)
 make agent-venv         # .venv-agent, incl. Chromium for PDF reports
 make agent-test         # offline tests
 make agent-listen       # investigate failures as they arrive
 ```
-All commands: **[COMMANDS.md](COMMANDS.md)**. `make help` lists every target.
+All commands: **[COMMANDS.md](COMMANDS.md)**. `make help` (at the repo root) lists every target.
 
 ## GCP resources
 Sherlock **creates no GCP resources**. The `dataflow-agent` repo's Terraform creates everything it uses: the
-`dfa-agent` service account and its least-privilege IAM, the `file_audit.agent_incidents` table, the error
+`dfa-agent` service account and its least-privilege IAM, the error
 subscription, and the grant that lets your account impersonate `dfa-agent` (`infra/agent.tf` there). Sherlock only
 reads their names from `.env`.
 
@@ -42,3 +43,12 @@ reads their names from `.env`.
 ## Prerequisites
 Python 3.12, `gcloud` authenticated (application-default credentials) with permission to impersonate `dfa-agent`,
 and Ollama with `llama3.2` for the LLM steps (the agent falls back to rules without it).
+
+
+## IIM integration
+With `DATABASE_URL` set, the agent registers its application (`APP_ID`, `APP_NAME`), records every incident, run,
+action and approval in the IIM Postgres database (this replaced BigQuery `agent_incidents`), and streams every step to
+the live monitor. Incident files go to `ACTIONS_PATH`: a local folder (default `actions`) or `gs://bucket/prefix`.
+Approvals from the UI run `python -m incident_core.runner approve --incident <id> --action <id> --decision approve
+--actor "<name>" --json`; `make agent-approve INCIDENT=<id>` still works interactively. See `../project.md`.
+

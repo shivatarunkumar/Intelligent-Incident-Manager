@@ -15,6 +15,7 @@ from pathlib import Path
 
 from langgraph.graph import END, START, StateGraph
 
+from incident_core import artifacts
 from incident_core.agents.gatherer import make_gatherer_node
 from incident_core.agents.investigator import make_investigator_node, route_after_investigation
 from incident_core.agents.log_analyst import make_log_analyst_node
@@ -23,12 +24,12 @@ from incident_core.agents.reviewers import make_action_review_node, make_code_re
 from incident_core.knowledge import Knowledge
 from incident_core.llm import llm_label
 from incident_core.models import AUTO_APPROVED, NEEDS_HUMAN, REPORT
-from incident_core.report.writer import incident_dir, write_report
+from incident_core.report.writer import SNAPSHOT_KEYS, incident_dir, write_report
 from incident_core.state import IncidentState
 from incident_core.trace import tracer
 
 log = logging.getLogger(__name__)
-ROLES = ("audit_agent", "gcp_agent", "investigator", "action_planner", "code_reviewer", "action_reviewer")  # LLM roles
+ROLES = ("audit_agent", "gcp_agent", "investigator", "action_planner", "code_writer", "code_reviewer", "action_reviewer")  # LLM roles
 NO_INCIDENT = "NO_INCIDENT"
 
 
@@ -156,8 +157,11 @@ def build_graph(cfg: dict, pack, store, checkpointer=None):
             "report_path": (state.get("report_paths") or {}).get("report_pdf"),
             "llm_models": {role: llm_label(cfg, role) for role in ROLES},
             "actor": "df-agent",
+            "title": state["event"].get("title"),
+            "artifacts_uri": artifacts.uri_for(cfg, state["incident_id"]),
+            "snapshot": {k: state.get(k) for k in SNAPSHOT_KEYS},
         })  # fmt: skip
-        tracer().event("record", "note", f"recorded status {state['status']} in agent_incidents")
+        tracer().event("record", "note", f"recorded status {state['status']} in the incident store")
         return {}
 
     nodes = {

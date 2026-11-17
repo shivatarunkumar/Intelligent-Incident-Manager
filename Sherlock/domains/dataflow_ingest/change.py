@@ -60,7 +60,7 @@ def _not_required(state: dict) -> dict | None:
         return _no_change(
             "The file was re-run automatically under the agent's retry policy (transient platform failure). Nothing in "
             "the service changes, so no change record is needed; the retry is recorded in the report and in "
-            "file_audit.agent_incidents.",
+            "the IIM incident history.",
             ["Check that the re-run succeeded (the new job for the same file in file_audit.job_metadata).",
              "If the same transient error repeats, a capacity/config change may be needed: re-investigate with "
              f"make agent-replay JOB_ID={state['incident_id']}."],
@@ -366,7 +366,7 @@ class ChangeDraft:
     def approvals(self) -> dict:
         bullets = {
             "Standard": ["Pre-approved standard change model \"Re-run ingestion file\" (create-only copy, no service change).",
-                         "Approval recorded by running make agent-approve (logged in file_audit.agent_incidents)."],
+                         "Approval recorded in IIM (UI or make agent-approve), with the approver's name."],
             "Normal": ["Peer review of the change (pull request / terraform plan).", "Change manager approval.",
                        "CAB approval at the CAB date."],
             "Emergency": ["Emergency CAB (ECAB) approval before implementation (SEV1: repeated failures).",

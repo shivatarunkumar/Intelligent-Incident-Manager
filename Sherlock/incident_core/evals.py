@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from incident_core.agents.investigator import make_investigator_node
+from incident_core.config import AGENT_ROOT
 from incident_core.agents.log_analyst import make_log_analyst_node
 from incident_core.knowledge import Knowledge
 from incident_core.models import CATEGORIES
@@ -24,7 +25,7 @@ _SIGNAL_KINDS = {"get_job", "get_validation_results", "get_dataflow_errors", "ge
 
 
 def cases_dir(cfg: dict) -> Path:
-    path = Path(cfg["actions_dir"]).parent / "evals" / "cases"
+    path = AGENT_ROOT / "evals" / "cases"
     path.mkdir(parents=True, exist_ok=True)
     return path
 

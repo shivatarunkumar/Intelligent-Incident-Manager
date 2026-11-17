@@ -1,12 +1,18 @@
 # Handy commands: Sherlock (df-agent)
 
-Run everything from `Sherlock/`. `make help` lists every target. The GCP resources come from the `dataflow-agent`
+Run everything from the **repo root** (`Intelligent-Incident-Manager/`): there is one Makefile for all parts.
+`make help` lists every target. The GCP resources come from the `dataflow-agent`
 repo (`make gcs-setup` there); start Airflow there too (`make airflow-up`) and stop it when you're done (`make airflow-down`).
 
 ## 1. Setup (once)
 ```bash
-cp .env.example .env     # check the values match `terraform -chdir=infra output` in dataflow-agent
+cp Sherlock/.env.example Sherlock/.env   # check the values match `terraform -chdir=infra output` in dataflow-agent
 make agent-venv          # .venv-agent + headless Chromium for report PDFs
+```
+
+Check that everything the agent needs is in place (read-only):
+```bash
+make gcp-check     # resources exist + the dfa-agent identity has each permission it needs; also Postgres and the LLM
 ```
 
 ## 2. Local tests (free, no GCP, no LLM)
@@ -23,7 +29,7 @@ make agent-once                                # or: handle one pending event, t
 make agent-replay JOB_ID=<job_id>              # re-investigate a job (no Pub/Sub needed)
 make agent-approve INCIDENT=<job_id>           # approve a pending retry after fixing the cause
 ```
-Output per incident in `actions/<job_id>/`:
+Output per incident in `Sherlock/actions/<job_id>/`:
 - `report.pdf`: the incident report
 - `change.md`: ServiceNow change request draft, or why none is needed
 - `details/`: `report.md`, `evidence.json`, `trace.md`, `llm/`, … (supporting files)

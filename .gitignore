@@ -227,3 +227,6 @@ Sherlock/actions/
 Sherlock/.state/
 Sherlock/.venv-agent/
 .DS_Store
+
+# IIM frontend
+node_modules/

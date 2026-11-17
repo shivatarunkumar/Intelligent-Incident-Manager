@@ -74,6 +74,10 @@ class DomainPack(ABC):
         """Domain-specific report content: {"facts": [(label, value)], "failed_checks": [...], "links": {...},
         "timeline": [...]}."""
 
+    def storage_credentials(self):
+        """Credentials for uploading incident files when ACTIONS_PATH is gs:// (None = application default)."""
+        return None
+
     def repo_root(self):
         """Repository root for read-only code access (code proposals / git apply --check). None = disabled."""
         return None

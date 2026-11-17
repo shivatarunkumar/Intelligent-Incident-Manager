@@ -23,6 +23,14 @@ log = logging.getLogger("df-agent.trace")
 # Kinds shown in the report / trace.md (everything is kept in trace.jsonl).
 REPORT_KINDS = ("start", "end", "tool", "llm", "signature", "decision", "execution", "note", "error")
 
+# Live monitor (incident_core/events.py): called with (incident_id, record) for every step; None = off.
+_event_sink = None
+
+
+def set_event_sink(sink) -> None:
+    global _event_sink
+    _event_sink = sink
+
 
 class Tracer:
     def __init__(self, incident_id: str, out_dir: str, save_llm_io: bool = True):
@@ -49,6 +57,11 @@ class Tracer:
         with self._lock:
             with self.path.open("a") as f:
                 f.write(json.dumps(record, default=str) + "\n")
+        if _event_sink is not None:
+            try:
+                _event_sink(self.incident_id, record)
+            except Exception:  # noqa: BLE001 - the live monitor must never break an investigation
+                pass
         suffix = f" ({duration_s:.1f}s)" if duration_s is not None else ""
         log.log(level, "[%s] %-16s %s%s", self.short, node, message, suffix)
         return record

@@ -1,83 +1,28 @@
 """Action planner: actions come from the playbook (+ domain code for parameters); the LLM writes the narrative.
 
-Optional (features.generate_patches): drafts a unified diff for PROPOSE_CODE_CHANGE by reading repo files.
+Optional (features.generate_patches + a pipeline repo): recommends the actual code change for PROPOSE_CODE_CHANGE
+(incident_core/agents/coder.py, df-agent.md §25). Nothing is ever written to the repo.
 """
 
 import json
 from pathlib import Path
 
-from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
-
-from incident_core.agents.common import event_brief, evidence_text
+from incident_core.agents.coder import propose_code_change
+from incident_core.agents.common import event_brief
 from incident_core.knowledge import Knowledge
 from incident_core.llm import get_llm, structured
-from incident_core.models import PatchOut, plan_text_model
+from incident_core.models import plan_text_model
 from incident_core.trace import tracer
 
-_SKIP = {".git", ".venv", ".venv-agent", "__pycache__", ".terraform", "actions", ".state"}
 
-
-_SENSITIVE = ("tfstate", ".env", "credential", "secret", "key.json")
-
-
-def _safe_path(root: Path, rel: str) -> Path:
-    """Read-only access confined to the repo, excluding venvs, state and anything secret-looking."""
-    root = root.resolve()
-    path = (root / rel).resolve()
-    if path != root and root not in path.parents:
-        raise ValueError("path outside repository")
-    if any(part in _SKIP for part in path.relative_to(root).parts) or any(s in path.name for s in _SENSITIVE):
-        raise ValueError("path not allowed")
-    return path
-
-
-def read_repo_file(root: Path, path: str) -> str:
-    return _safe_path(root, path).read_text()[:12000]
-
-
-def list_repo(root: Path, path: str = ".") -> str:
-    base = _safe_path(root, path)
-    entries = sorted(p.name + ("/" if p.is_dir() else "") for p in base.iterdir() if p.name not in _SKIP)
-    return "\n".join(entries[:200])
-
-
-def _draft_patch(llm, root: Path, state: dict, action: dict, budget: int = 6):
-    tools = [
-        {"type": "function", "function": {"name": "read_repo_file", "description": "Read a repository file (relative path).",
-                                          "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
-        {"type": "function", "function": {"name": "list_repo", "description": "List a repository directory (relative path).",
-                                          "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
-    ]  # fmt: skip
-    rc = state["root_cause"]
-    messages = [
-        SystemMessage(content="You fix pipeline code. Read only the files you need, then stop calling tools."),
-        HumanMessage(content=f"Root cause:\n{json.dumps(rc, default=str)}\n\nProposed change:\n{action['description']}\n\n"
-                             f"Evidence:\n{evidence_text(state.get('evidence', []), 6000)}"),
-    ]  # fmt: skip
-    bound = llm.bind_tools(tools)
-    for _ in range(budget):
-        response = bound.invoke(messages)
-        calls = getattr(response, "tool_calls", None) or []
-        if not calls:
-            break
-        messages.append(response)
-        for call in calls:
-            try:
-                fn = read_repo_file if call["name"] == "read_repo_file" else list_repo
-                result = fn(root, **(call.get("args") or {}))
-            except Exception as exc:
-                result = f"error: {exc}"
-            messages.append(ToolMessage(content=result, tool_call_id=call.get("id") or call["name"]))
-    context = "\n\n".join(m.content for m in messages if isinstance(m, ToolMessage))[:20000]
-    return structured(
-        llm,
-        PatchOut,
-        "Write a minimal, correct unified diff (git format, paths relative to the repo root). Include a unit test if possible. "
-        "Never delete files, data or infrastructure.",
-        f"Root cause:\n{json.dumps(rc, default=str)}\n\nChange:\n{action['description']}\n\nFiles read:\n{context}",
-        role="action_planner",
-        purpose="draft_patch",
-    )
+def _agent_vocabulary(pack) -> set:
+    """The agent's own tool names and their argument names: quoted in runbooks, but not pipeline code."""
+    words = set()
+    for gatherer in pack.gatherers():
+        for tool in gatherer.tools:
+            words.add(tool.name)
+            words.update((tool.args_schema or {}).keys())
+    return words
 
 
 class _Fill(dict):
@@ -147,19 +92,25 @@ def make_planner_node(cfg: dict, knowledge: Knowledge, pack):
             notes.append("action_planner: no LLM narrative; used playbook descriptions")
             tracer().event("action_planner", "note", f"playbook default descriptions for {[a['type'] for a in open_actions]}")
 
+        # 3) The actual code change for PROPOSE_CODE_CHANGE (validated edits → diff), read-only on the repo.
         root = pack.repo_root()
-        if cfg["features"].get("generate_patches") and root and llm is not None:
-            for action in actions:
-                if action["type"] == "PROPOSE_CODE_CHANGE":
-                    try:
-                        patch = _draft_patch(llm, Path(root), state, action)
-                        if patch and patch.unified_diff.strip():
-                            action["patch"] = patch.unified_diff
-                            action["patch_explanation"] = patch.explanation
-                            tracer().event("action_planner", "note", f"patch drafted ({len(patch.unified_diff)} chars)")
-                    except Exception as exc:
-                        notes.append(f"action_planner: patch drafting failed ({exc})")
-                        tracer().event("action_planner", "error", f"patch drafting failed: {exc}")
+        coder = get_llm(cfg, "code_writer") if cfg["features"].get("generate_patches") and root else None
+        for action in actions if coder is not None else []:
+            if action["type"] != "PROPOSE_CODE_CHANGE":
+                continue
+            try:
+                result = propose_code_change(coder, Path(root), state, action,
+                                             knowledge.runbooks(rc.get("runbooks", []), 6000),
+                                             ignore=_agent_vocabulary(pack))  # fmt: skip
+            except Exception as exc:
+                result = {"problems": [f"code change failed: {exc}"]}
+                tracer().event("action_planner", "error", f"code change failed: {exc}")
+            if result.get("patch"):
+                action.update(patch=result["patch"], patch_explanation=result["explanation"],
+                              patch_files=result["files"])  # fmt: skip
+            else:
+                action["patch_problems"] = result.get("problems")
+                notes.append(f"action_planner: no valid code change ({'; '.join(result.get('problems') or [])[:200]})")
         return {"plan": actions, "notes": notes}
 
     return node

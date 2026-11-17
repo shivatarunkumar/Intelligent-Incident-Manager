@@ -15,9 +15,10 @@ def _rows(clients, sql: str, **params) -> list:
     return [json.loads(json.dumps(dict(row.items()), default=str)) for row in job.result()]
 
 
-def build_audit_tools(clients, gcp: dict) -> list:
+def build_audit_tools(clients, gcp: dict, agent_history=None) -> list:
+    """agent_history(subject) -> rows: the agent's own earlier runs for a file (IIM incident store, not BigQuery)."""
     ds = f"`{gcp['project']}.{gcp['audit_dataset']}"
-    jobs, checks, incidents = f"{ds}.job_metadata`", f"{ds}.validation_metadata`", f"{ds}.{gcp['incidents_table']}`"
+    jobs, checks = f"{ds}.job_metadata`", f"{ds}.validation_metadata`"
 
     def get_job(job_id: str):
         rows = _rows(clients, f"SELECT * FROM {jobs} WHERE job_id = @job_id", job_id=job_id)
@@ -52,9 +53,7 @@ def build_audit_tools(clients, gcp: dict) -> list:
         return f"{job_name} outcomes in the last {hours}h: {[(r['status'], r['error_code'], r['jobs']) for r in rows]}", rows
 
     def get_agent_history(file_name: str):
-        rows = _rows(clients, f"""
-            SELECT incident_id, status, category, executed_retry_count, actor, created_at FROM {incidents}
-            WHERE subject = @subject ORDER BY created_at DESC LIMIT 20""", subject=file_name)
+        rows = json.loads(json.dumps(agent_history(file_name) if agent_history else [], default=str))
         retries = sum(int(r.get("executed_retry_count") or 0) for r in rows)
         return f"{len(rows)} previous agent records for {file_name}; retries executed: {retries}", rows
 

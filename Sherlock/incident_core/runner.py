@@ -3,7 +3,8 @@
   python -m incident_core.runner listen            # long-running, one incident at a time
   python -m incident_core.runner once              # at most one pending event
   python -m incident_core.runner replay --ref JOB  # rebuild the event from the audit tables and run the graph
-  python -m incident_core.runner approve --incident JOB
+  python -m incident_core.runner approve --incident JOB                       # interactive y/N per pending action
+  python -m incident_core.runner approve --incident JOB --action 12 --decision approve --actor "Tarun" --json
   python -m incident_core.runner knowledge-check
 """
 
@@ -17,14 +18,18 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from incident_core.knowledge import Knowledge
+from incident_core import artifacts
 from incident_core.config import load_config
+from incident_core.db import Database
+from incident_core.events import IDLE, INVESTIGATING, LiveEvents
+from incident_core.knowledge import Knowledge
 from incident_core.graph import build_graph, sqlite_checkpointer
 from incident_core.models import NEEDS_HUMAN
 from incident_core.policy import PolicyEngine
 from incident_core.report.writer import detail_file, details_dir
-from incident_core.store import CompositeStore, LocalIncidentStore
-from incident_core.trace import end_trace, start_trace
+from incident_core.store import (BLOCKED, EXECUTED, FAILED, REJECTED_BY_HUMAN, CompositeStore, LocalIncidentStore,
+                                 PostgresIncidentStore)
+from incident_core.trace import end_trace, set_event_sink, start_trace
 
 log = logging.getLogger("df-agent")
 
@@ -35,15 +40,42 @@ def load_pack(cfg: dict):
 
 
 def make_store(cfg: dict, pack):
-    primary = pack.incident_store() if hasattr(pack, "incident_store") else None
+    """Postgres (IIM database) when DATABASE_URL is set, always mirrored to the local JSONL log."""
+    primary = None
+    if cfg.get("database_url"):
+        primary = PostgresIncidentStore(Database(cfg["database_url"]), cfg["app"]["id"], cfg["app"]["name"])
+        try:
+            primary.register()
+            log.info("reporting to IIM as application %s (%s)", cfg["app"]["id"], cfg["app"]["name"])
+        except Exception as exc:
+            log.error("IIM database unreachable (%s); incidents are kept in the local log until it is back", exc)
+    else:
+        log.warning("DATABASE_URL is not set: incidents are kept in the local log only and won't appear in the UI")
     store = CompositeStore(primary, LocalIncidentStore(cfg["state_dir"]))
     if hasattr(pack, "attach_store"):
         pack.attach_store(store)
     return store
 
 
-def run_incident(cfg, pack, store, event: dict, force: bool = False) -> dict:
+def start_live(cfg: dict):
+    """Live monitor feed (agent_events + agent_status); None without a database."""
+    if not cfg.get("database_url"):
+        return None
+    live = LiveEvents(Database(cfg["database_url"]), cfg["app"]["id"]).start(cfg.get("live_events_retention_days", 30))
+    set_event_sink(live.emit)
+    return live
+
+
+def stop_live(live) -> None:
+    if live is not None:
+        set_event_sink(None)
+        live.stop()
+
+
+def run_incident(cfg, pack, store, event: dict, force: bool = False, live=None) -> dict:
     incident_id = event["incident_id"]
+    if live is not None:
+        live.status(INVESTIGATING, incident_id)
     graph = build_graph(cfg, pack, store, checkpointer=sqlite_checkpointer(cfg))
     thread = f"{incident_id}:{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}"
     trace = start_trace(incident_id, str(details_dir(cfg, incident_id)), cfg["logging"].get("save_llm_io", True))
@@ -70,6 +102,13 @@ def run_incident(cfg, pack, store, event: dict, force: bool = False) -> dict:
         return result
     finally:
         end_trace()
+        try:
+            artifacts.publish(cfg, incident_id, pack.storage_credentials() if artifacts.is_gcs(cfg) else None)
+        except Exception as exc:
+            log.error("could not upload incident files to %s (kept in %s): %s", cfg.get("actions_uri"),
+                      cfg["actions_dir"], exc)  # fmt: skip
+        if live is not None:
+            live.status(IDLE)
 
 
 def record_error(cfg, store, event: dict, exc: Exception):
@@ -78,7 +117,7 @@ def record_error(cfg, store, event: dict, exc: Exception):
                   "actor": "df-agent"})  # fmt: skip
 
 
-def cmd_pull(cfg, pack, store, once: bool):
+def cmd_pull(cfg, pack, store, once: bool, live=None):
     from google.api_core.exceptions import DeadlineExceeded
     from google.cloud import pubsub_v1
 
@@ -110,7 +149,7 @@ def cmd_pull(cfg, pack, store, once: bool):
             subscriber.acknowledge(request={"subscription": sub, "ack_ids": [received.ack_id]})
             continue
         try:
-            run_incident(cfg, pack, store, event)
+            run_incident(cfg, pack, store, event, live=live)
             subscriber.acknowledge(request={"subscription": sub, "ack_ids": [received.ack_id]})
         except Exception as exc:
             log.exception("incident %s failed; message will be redelivered", event["incident_id"])
@@ -121,60 +160,116 @@ def cmd_pull(cfg, pack, store, once: bool):
             return
 
 
-def cmd_replay(cfg, pack, store, ref: str):
-    run_incident(cfg, pack, store, pack.event_from_reference(ref), force=True)
+def cmd_replay(cfg, pack, store, ref: str, live=None):
+    run_incident(cfg, pack, store, pack.event_from_reference(ref), force=True, live=live)
 
 
-def cmd_approve(cfg, pack, store, incident_id: str, assume_yes: bool):
+def _load_for_approval(cfg, store, incident_id: str):
+    """(snapshot, pending [(db_action_row|None, action, decision)], postgres store|None).
+    The database is the source when it knows the incident (works with gs:// report files); else details/state.json."""
+    pg = store.primary if isinstance(store.primary, PostgresIncidentStore) else None
+    incident = pg.get_incident(incident_id) if pg else None
+    if incident and incident.get("snapshot"):
+        snapshot = incident["snapshot"]
+        pending = [(row, snapshot["plan"][row["seq"]], snapshot["decisions"][row["seq"]])
+                   for row in pg.pending_actions(incident_id)]  # fmt: skip
+        return snapshot, pending, pg
     path = detail_file(cfg, incident_id, "state.json")
     if not path.exists():
-        sys.exit(f"No incident snapshot at {path}")
+        return None, [], pg
     snapshot = json.loads(path.read_text())
-    engine = PolicyEngine(Knowledge(cfg["knowledge_dir"]).policies, pack.config_values())
-    pending = [(a, d) for a, d in zip(snapshot["plan"], snapshot["decisions"]) if d["decision"] == NEEDS_HUMAN]
-    if not pending:
-        print("Nothing awaiting approval for this incident.")
-        return
+    pending = [(None, a, d) for a, d in zip(snapshot["plan"], snapshot["decisions"]) if d["decision"] == NEEDS_HUMAN]
+    return snapshot, pending, None
 
-    user = getpass.getuser()
-    executed = []
-    for action, decision in pending:
+
+def cmd_approve(cfg, pack, store, incident_id: str, assume_yes: bool = False, action_id: int = None,
+                decision: str = None, actor: str = None, comment: str = "", as_json: bool = False):
+    """Human decision on pending actions. Interactive (y/N per action) by default; the IIM API calls it with
+    --action/--decision/--actor/--json. The policy is re-checked with fresh facts before anything executes."""
+
+    def finish(payload: dict, code: int = 0):
+        if as_json:
+            print(json.dumps(payload, default=str))
+        elif payload.get("error"):
+            print(payload["error"])
+        sys.exit(code)
+
+    snapshot, pending, pg = _load_for_approval(cfg, store, incident_id)
+    if snapshot is None:
+        finish({"incident_id": incident_id, "error": f"No incident snapshot for {incident_id}"}, 2)
+    if action_id is not None:
+        pending = [p for p in pending if p[0] is not None and p[0]["id"] == action_id]
+        if not pending:
+            finish({"incident_id": incident_id, "error": f"Action {action_id} is not awaiting approval"}, 3)
+    if not pending:
+        finish({"incident_id": incident_id, "error": "Nothing awaiting approval for this incident."}, 0)
+
+    engine = PolicyEngine(Knowledge(cfg["knowledge_dir"]).policies, pack.config_values())
+    actor = actor or getpass.getuser()
+    results = []
+    for row, action, policy_decision in pending:
         facts = pack.policy_facts(action, snapshot["event"], snapshot["root_cause"])
         blockers = engine.recheck_for_human(action, facts)
-        print(f"\n{action['type']}  params={json.dumps(action.get('params', {}))}\n  {action.get('description', '')}")
-        print(f"  agent decision: {'; '.join(decision['reasons'])}")
-        if blockers:
-            print(f"  BLOCKED by policy now: {'; '.join(blockers)}")
-            continue
-        answer = "y" if assume_yes else input("  Execute? [y/N] ").strip().lower()
-        if answer != "y":
-            print("  skipped")
-            continue
-        record = {"action_type": action["type"], "params": action.get("params", {}), "actor": user,
-                  "at": datetime.now(timezone.utc).isoformat()}  # fmt: skip
-        try:
-            record.update(status="DONE", result=pack.execute(action, incident_id))
-        except Exception as exc:
-            record.update(status="FAILED", result={"error": str(exc)})
-        print(f"  {record['status']}: {record['result']}")
-        executed.append(record)
+        if not as_json:
+            print(f"\n{action['type']}  params={json.dumps(action.get('params', {}))}\n  {action.get('description', '')}")
+            print(f"  agent decision: {'; '.join(policy_decision['reasons'])}")
+        if decision is None:  # interactive
+            if blockers:
+                print(f"  BLOCKED by policy now: {'; '.join(blockers)}")
+                continue
+            if not assume_yes and input("  Execute? [y/N] ").strip().lower() != "y":
+                print("  skipped")
+                continue
+        choice = decision or "approve"
+        record = {"action_id": row["id"] if row else None, "action_type": action["type"],
+                  "params": action.get("params", {}), "decision": choice.upper(), "actor": actor,
+                  "comment": comment or None, "at": datetime.now(timezone.utc).isoformat()}  # fmt: skip
+        if choice == "reject":
+            record.update(status="REJECTED", result={"reason": comment or "rejected by a person"})
+            state = REJECTED_BY_HUMAN
+        elif blockers:
+            record.update(status="BLOCKED", result={"blockers": blockers})
+            state = BLOCKED
+        else:
+            try:
+                record.update(status="DONE", result=pack.execute(action, incident_id))
+            except Exception as exc:
+                record.update(status="FAILED", result={"error": str(exc)})
+            state = EXECUTED if record["status"] == "DONE" else FAILED
+        if not as_json:
+            print(f"  {record['status']}: {record['result']}")
+        if pg is not None and row is not None:
+            pg.resolve_action(row["id"], state, record["result"])
+            pg.add_approval(incident_id, row["id"], action["type"], record["decision"], actor, comment,
+                            record["status"], record["result"])  # fmt: skip
+        results.append(record)
 
+    executed = [r for r in results if r["status"] in ("DONE", "FAILED")]
+    status = snapshot.get("status")
     if executed:
-        snapshot.setdefault("approvals", []).extend(executed)
-        path.write_text(json.dumps(snapshot, indent=2, default=str))
-        with (path.parent / "review.md").open("a") as f:
-            for e in executed:
-                f.write(f"- Human approval by {user}: {e['action_type']} → {e['status']} {e['result']}\n")
+        status = "APPROVED_BY_HUMAN"
+    elif results and all(r["status"] == "REJECTED" for r in results) and not (pg and pg.pending_actions(incident_id)):
+        status = "REJECTED_BY_HUMAN"
+    if results:
+        path = detail_file(cfg, incident_id, "state.json")
+        if path.exists():  # local report files: keep state.json and review.md in step, as before
+            local = json.loads(path.read_text())
+            local.setdefault("approvals", []).extend(results)
+            path.write_text(json.dumps(local, indent=2, default=str))
+            with (path.parent / "review.md").open("a") as f:
+                for e in results:
+                    f.write(f"- Human decision by {actor}: {e['decision']} {e['action_type']} → {e['status']} {e['result']}\n")
         store.record({
             "incident_id": incident_id,
             "subject": snapshot["event"].get("subject"),
             "event_status": snapshot["event"].get("status"),
-            "status": "APPROVED_BY_HUMAN",
+            "status": status,
             "category": snapshot["root_cause"].get("category"),
             "executed_actions": executed,
             "executed_retry_count": sum(1 for e in executed if e["action_type"] == "RETRY_FILE" and e["status"] == "DONE"),
-            "actor": user,
+            "actor": actor,
         })  # fmt: skip
+    finish({"incident_id": incident_id, "status": status, "results": results})
 
 
 def cmd_knowledge_check(cfg) -> int:
@@ -228,6 +323,11 @@ def main(argv=None):
     approve = sub.add_parser("approve")
     approve.add_argument("--incident", required=True)
     approve.add_argument("--yes", action="store_true", help="approve every pending action without prompting")
+    approve.add_argument("--action", type=int, help="database id of one pending action (non-interactive)")
+    approve.add_argument("--decision", choices=["approve", "reject"], help="decision for --action")
+    approve.add_argument("--actor", help="who decided (default: your OS user)")
+    approve.add_argument("--comment", default="")
+    approve.add_argument("--json", action="store_true", help="print the result as JSON (used by the IIM API)")
     sub.add_parser("knowledge-check")
     graph = sub.add_parser("graph", help="export the agent workflow as a Mermaid diagram")
     graph.add_argument("--out", default="graph.mmd")
@@ -262,12 +362,22 @@ def main(argv=None):
         cmd_graph(cfg, pack, args.out, args.png)
         return
     store = make_store(cfg, pack)
-    if args.cmd in ("listen", "once"):
-        cmd_pull(cfg, pack, store, once=args.cmd == "once")
-    elif args.cmd == "replay":
-        cmd_replay(cfg, pack, store, args.ref)
-    elif args.cmd == "approve":
-        cmd_approve(cfg, pack, store, args.incident, args.yes)
+    if args.cmd == "approve":
+        if (args.action is None) != (args.decision is None):
+            parser.error("--action and --decision go together")
+        cmd_approve(cfg, pack, store, args.incident, args.yes, args.action, args.decision, args.actor, args.comment,
+                    args.json)  # fmt: skip
+        return
+    live = start_live(cfg)
+    try:
+        if args.cmd in ("listen", "once"):
+            cmd_pull(cfg, pack, store, once=args.cmd == "once", live=live)
+        elif args.cmd == "replay":
+            cmd_replay(cfg, pack, store, args.ref, live=live)
+    except KeyboardInterrupt:
+        log.info("stopped")
+    finally:
+        stop_live(live)
 
 
 if __name__ == "__main__":

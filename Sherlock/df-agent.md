@@ -577,12 +577,13 @@ The agent was split out of the pipeline repo so the two can evolve independently
 |---|---|---|
 | Contents | `infra/`, `dags/`, `dataflow-job/`, `mockdata/`, `scripts/` | `incident_core/`, `domains/`, `knowledge/` (was `brain/`), `evals/`, `tests/`, `config.yaml`, this doc |
 | GCP resources | Creates **all** of them, including `infra/agent.tf` (SA `dfa-agent`, IAM, `file_audit.agent_incidents`) and the `agent_operator` impersonation grant | Creates **none**; only reads/uses them |
-| Make targets | pipeline, Airflow and infra targets | the same `agent-*` targets as before, run from `Sherlock/` |
+| Make targets | pipeline, Airflow and infra targets | the same `agent-*` targets as before, in the repo-root Makefile (one Makefile for the whole IIM repo) |
 
 What changed in the agent:
 - **Configuration:** the `DFA_*` values used to come from the pipeline's Terraform outputs. They now come from
-  `Sherlock/.env` (copy `.env.example`; the values are the pipeline's `terraform -chdir=infra output`). The Makefile
-  exports them; `config.yaml` is unchanged. Targets that talk to GCP fail fast without `.env` (`make env-check`).
+  `Sherlock/.env` (copy `.env.example`; the values are the pipeline's `terraform -chdir=infra output`). The agent
+  loads that file at startup (`config.load_env`; shell variables win); `config.yaml` is unchanged. Targets that talk to
+  GCP fail fast without it (`make agent-env-check`).
 - **Pipeline code access via `.env`:** `DataflowIngestPack.repo_root()` no longer assumes the parent folder. It returns
   `DFA_PIPELINE_REPO` (config `pipeline_repo`; relative to `Sherlock/` or absolute) when that folder exists, else
   `None`. With it set, the planner's `read_repo_file` / `list_repo` (confined to that folder, no venvs, state or
@@ -606,3 +607,28 @@ playbooks, policies, runbooks, BQ schemas). Earlier sections keep the old names 
 | `python -m incident_core.runner brain-check` | `... knowledge-check` |
 | `make agent-brain-sync` | `make agent-knowledge-check` (it only checks; nothing is synced since §23) |
 | `tests/test_signatures_and_brain.py` | `tests/test_signatures_and_knowledge.py` |
+
+## 25. Real code-change proposals (2026-11-17)
+For a `PROPOSE_CODE_CHANGE` the agent now recommends the **actual code edit**, not just a description. It never
+writes to the pipeline repo: the change is shown in the IIM UI (diff, review, download) and recorded; a person applies
+it and raises the PR.
+
+How it works (`incident_core/agents/coder.py`, on when `features.generate_patches: true` and `DFA_PIPELINE_REPO` is set):
+1. **Pick the files deterministically** (≤ 4): traceback frames that match a repo file by path suffix, file paths named
+   in the runbook/action text, and files containing the symbols the runbook names in backticks (e.g. `ReadFromText`,
+   `ParseRecord` for ENCODING_ERROR). Tests, venvs, state and secret-looking files are never read.
+2. **Ask the model for edits, not a diff** (role `code_writer`, falls back to the default model): a short explanation
+   plus `{path, find, replace}` edits where `find` is copied verbatim from the file. A new file (e.g. a unit test) has
+   an empty `find`.
+3. **Validate against the real code**: the path is inside the repo and not infrastructure (Terraform) or secrets;
+   `find` occurs exactly once (trailing-whitespace-tolerant); Python files still parse. Rejected edits go back to the
+   model once with the reasons.
+4. **Build the diff itself** (difflib, git format, `a/` `b/` paths relative to the repo root) → `details/proposed.patch`;
+   the code reviewer then runs `git apply --check` on it and gives a verdict and risk.
+
+Database (migration `002_code_changes.sql`): `actions.patch`, `patch_explanation`, `patch_files`, `review`.
+UI: Actions tab shows the diff, the files, the review and `git apply` result, Copy / Download `.patch`, and
+**Accept / Reject proposal** (recorded in `approvals` with the typed name; nothing is executed). The incident page title
+is the job id.
+Model quality matters: llama3.2 often can't produce valid edits (the proposal is then left as a description, with the
+reason in the trace); point `llm.roles.code_writer` at Claude for reliable patches.

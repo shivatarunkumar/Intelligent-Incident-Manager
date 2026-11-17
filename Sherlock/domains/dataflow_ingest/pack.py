@@ -5,7 +5,6 @@ from pathlib import Path
 
 from incident_core.config import AGENT_ROOT
 from incident_core.domain import DomainPack, Gatherer
-from incident_core.store import BigQueryIncidentStore
 
 from domains.dataflow_ingest import event as event_mod
 from domains.dataflow_ingest.change import build_change_request
@@ -61,16 +60,16 @@ class DataflowIngestPack(DomainPack):
         self.gcp = cfg["gcp"]
         self.clients = clients or GcpClients(self.gcp)
         self.store = None
-        self._audit_tools = build_audit_tools(self.clients, self.gcp)
+        self._audit_tools = build_audit_tools(self.clients, self.gcp,
+                                              agent_history=lambda subject: self.store.history(subject) if self.store else [])
         self._gcp_tools = build_gcp_tools(self.clients, self.gcp)
 
     # --- wiring -------------------------------------------------------------------------------------
     def attach_store(self, store):
         self.store = store
 
-    def incident_store(self):
-        table = f"{self.gcp['project']}.{self.gcp['audit_dataset']}.{self.gcp['incidents_table']}"
-        return BigQueryIncidentStore(self.clients.bigquery, table)
+    def storage_credentials(self):
+        return self.clients.credentials
 
     def subscriber(self):
         return self.clients.subscriber
@@ -138,7 +137,7 @@ class DataflowIngestPack(DomainPack):
     def gatherers(self) -> list:
         return [
             Gatherer("audit_agent", "audit",
-                     "You investigate the pipeline's audit tables (job_metadata, validation_metadata, agent_incidents).",
+                     "You investigate the pipeline's audit tables (job_metadata, validation_metadata) and the agent's own incident history.",
                      self._audit_tools, default_audit_calls),
             Gatherer("gcp_agent", "gcp",
                      "You investigate top-down: the Airflow DAG run and its failed task's log first, then the Dataflow "

@@ -1,0 +1,6 @@
+fastapi>=0.115
+uvicorn[standard]>=0.32
+psycopg[binary,pool]>=3.2
+google-cloud-storage>=2.18      # read incident files when ACTIONS_PATH is gs://
+pytest>=8.0
+httpx>=0.27

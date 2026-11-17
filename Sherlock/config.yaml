@@ -3,8 +3,18 @@
 
 domain: dataflow_ingest
 knowledge_dir: knowledge
-actions_dir: actions
+# Incident files (report.pdf, change.md, details/): a local folder, or gs://bucket/prefix (see incident_core/artifacts.py).
+actions_dir: "${ACTIONS_PATH:-actions}"
 state_dir: .state                     # LangGraph SQLite checkpoints + local incident log
+
+# The application this agent reports for in the IIM UI (it registers itself on start).
+app:
+  id: "${APP_ID:-demo-agent}"
+  name: "${APP_NAME:-Demo-Agent}"
+
+# IIM Postgres: incident index, history, approvals and the live monitor feed. Empty = local JSONL only, no UI.
+database_url: "${DATABASE_URL}"
+live_events_retention_days: 30
 # Local checkout of the pipeline repo (dataflow-agent), read-only: the planner reads files from it to draft patches
 # (features.generate_patches) and the code reviewer runs `git apply --check` there. Empty = no code access.
 pipeline_repo: "${DFA_PIPELINE_REPO}"
@@ -18,6 +28,7 @@ llm:
   #   investigator:   {provider: anthropic, model: "claude-sonnet-5-5"}
   #   action_planner: {provider: anthropic, model: "claude-sonnet-5-5"}
   #   code_reviewer:  {provider: anthropic, model: "claude-opus-5-5"}
+  #   code_writer:    {provider: anthropic, model: "claude-opus-5-5"}   # real code changes (§25): use a strong model
 
 logging:
   level: INFO                         # DEBUG adds library logs
@@ -31,7 +42,7 @@ planner:
   llm_narrative: true                 # only for actions without a deterministic signature remediation
 
 features:
-  generate_patches: false             # full unified diffs only with a strong model (df-agent.md §16)
+  generate_patches: true              # recommend the actual code change for CODE_BUG (df-agent.md §25; needs DFA_PIPELINE_REPO)
 
 limits:
   gatherer_extra_tool_calls: 4        # LLM-chosen lookups on top of the default evidence set
@@ -59,5 +70,4 @@ gcp:
   error_subscription: "${DFA_ERROR_SUBSCRIPTION}"
   audit_dataset: "${DFA_AUDIT_DATASET:-file_audit}"
   composer_env: "${DFA_COMPOSER_ENV:-dfa-composer}"   # Airflow REST API is reached through this environment
-  incidents_table: "agent_incidents"
   impersonate_service_account: "${DFA_AGENT_SA}"   # empty = use your own ADC credentials
