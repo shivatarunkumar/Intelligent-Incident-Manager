@@ -27,7 +27,7 @@ ollama pull llama3.2                    # local LLM (the agent falls back to rul
 Versions known to work: Python 3.12, Node 24, PostgreSQL 17.
 
 ### 2. Clone both repos side by side
-The current code is on these branches; `master` only has the first commit until they are merged. Both repos are private,
+The current code is on these branches; `master` only has the first commit until they are merged. This repo is private,
 so sign in to GitHub first (`brew install gh && gh auth login`). Sherlock reads the pipeline code from `../../dataflow-agent` (relative to `Sherlock/`) to propose code changes.
 ```bash
 mkdir -p ~/workspace && cd ~/workspace
