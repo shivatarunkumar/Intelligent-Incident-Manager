@@ -4,11 +4,13 @@ Optional (features.generate_patches + a pipeline repo): recommends the actual co
 (incident_core/agents/coder.py, df-agent.md §25). Nothing is ever written to the repo.
 """
 
+import asyncio
 import json
 from pathlib import Path
 
 from incident_core.agents.coder import propose_code_change
 from incident_core.agents.common import event_brief
+from incident_core.guard import clean_root_cause, clean_value, is_destructive
 from incident_core.knowledge import Knowledge
 from incident_core.llm import get_llm, structured
 from incident_core.models import plan_text_model
@@ -46,8 +48,8 @@ def _apply_remediation(actions: list, rc: dict, context: dict) -> list:
     return filled
 
 
-def make_planner_node(cfg: dict, knowledge: Knowledge, pack):
-    def node(state: dict) -> dict:
+def make_planner_step(cfg: dict, knowledge: Knowledge, pack):
+    async def step(ctx, state: dict) -> dict:
         event, rc = state["event"], state["root_cause"]
         playbook = knowledge.playbooks.get(rc["category"]) or knowledge.playbooks["UNKNOWN"]
         actions = pack.build_actions(rc["category"], event, playbook)
@@ -57,7 +59,7 @@ def make_planner_node(cfg: dict, knowledge: Knowledge, pack):
                        actions=[{"type": a["type"], "params": a.get("params")} for a in actions])  # fmt: skip
 
         # 1) Deterministic remediation from the matched signature (exact permission/resource/principal), if any.
-        remediated = _apply_remediation(actions, rc, pack.remediation_context(state))
+        remediated = _apply_remediation(actions, rc, await asyncio.to_thread(pack.remediation_context, state))
         if remediated:
             tracer().event("action_planner", "note", f"deterministic remediation applied to {remediated} "
                                                      f"(signature '{(rc.get('signature') or {}).get('id')}')")  # fmt: skip
@@ -67,15 +69,17 @@ def make_planner_node(cfg: dict, knowledge: Knowledge, pack):
         llm = get_llm(cfg, "action_planner") if cfg.get("planner", {}).get("llm_narrative", True) else None
         out = None
         if open_actions and llm is not None:
-            out = structured(
+            safe = clean_root_cause(rc)
+            out = await structured(
+                ctx,
                 llm,
                 plan_text_model([a["type"] for a in open_actions]),
                 "You are the action planner for an incident. The action TYPES are fixed; for each, write a specific "
                 "description and concrete steps for a human, naming the exact error, resource and file from the facts. "
                 "Never suggest deleting, dropping, truncating or overwriting data, files or resources.",
-                f"Incident:\n{event_brief(event)}\n\nRoot cause: {rc['category']}: {rc['summary']}\n\n"
-                f"Error digest:\n{rc.get('digest_text') or 'none'}\n\n"
-                f"Actions (types fixed): {json.dumps([{'type': a['type'], 'params': a.get('params', {})} for a in open_actions])}\n\n"
+                f"Incident:\n{event_brief(event)}\n\nRoot cause: {rc['category']}: {safe.get('summary')}\n\n"
+                f"Error digest:\n{safe.get('digest_text') or 'none'}\n\n"
+                f"Actions (types fixed): {json.dumps(clean_value([{'type': a['type'], 'params': a.get('params', {})} for a in open_actions]))}\n\n"
                 f"Runbook:\n{knowledge.runbooks(rc.get('runbooks', []), 3500)}",
                 role="action_planner",
                 purpose="action_narrative",
@@ -85,8 +89,11 @@ def make_planner_node(cfg: dict, knowledge: Knowledge, pack):
             for action in open_actions:
                 text = texts.get(action["type"])
                 if text:
-                    action["description"] = text.description or action["description"]
-                    action["steps"] = text.steps
+                    if text.description and not is_destructive(text.description):
+                        action["description"] = text.description
+                    action["steps"] = [s for s in text.steps if not is_destructive(s)]
+                    if removed := len(text.steps) - len(action["steps"]) + is_destructive(text.description):
+                        tracer().event("action_planner", "guard", f"guardrail: removed {removed} destructive suggestion(s) from {action['type']}")
             tracer().event("action_planner", "note", f"LLM narrative applied to {sorted(texts)}")
         elif open_actions:
             notes.append("action_planner: no LLM narrative; used playbook descriptions")
@@ -99,9 +106,9 @@ def make_planner_node(cfg: dict, knowledge: Knowledge, pack):
             if action["type"] != "PROPOSE_CODE_CHANGE":
                 continue
             try:
-                result = propose_code_change(coder, Path(root), state, action,
-                                             knowledge.runbooks(rc.get("runbooks", []), 6000),
-                                             ignore=_agent_vocabulary(pack))  # fmt: skip
+                result = await propose_code_change(ctx, coder, Path(root), state, action,
+                                                   knowledge.runbooks(rc.get("runbooks", []), 6000),
+                                                   ignore=_agent_vocabulary(pack))  # fmt: skip
             except Exception as exc:
                 result = {"problems": [f"code change failed: {exc}"]}
                 tracer().event("action_planner", "error", f"code change failed: {exc}")
@@ -113,8 +120,8 @@ def make_planner_node(cfg: dict, knowledge: Knowledge, pack):
                 notes.append(f"action_planner: no valid code change ({'; '.join(result.get('problems') or [])[:200]})")
         return {"plan": actions, "notes": notes}
 
-    return node
+    return step
 
 
-def route_after_planning(state: dict):
+def route_after_planning(state: dict) -> str:
     return "code_review" if any(a["type"] == "PROPOSE_CODE_CHANGE" for a in state.get("plan", [])) else "review"

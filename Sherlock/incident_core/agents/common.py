@@ -1,22 +1,24 @@
 import json
 
+from incident_core.guard import clean_text, clean_value
+
 
 def event_brief(event: dict) -> str:
     """Compact event description for prompts."""
-    return json.dumps(
-        {k: event.get(k) for k in ("incident_id", "status", "title", "facts", "links")}, default=str, indent=1
-    )
+    brief = {k: event.get(k) for k in ("incident_id", "status", "title", "facts", "links")}
+    return json.dumps(clean_value(brief), default=str, indent=1)
 
 
 def evidence_text(evidence: list, max_chars: int, include_data: bool = True) -> str:
-    """Evidence for prompts: summaries first (all items), then data until the budget is used."""
-    lines = [f"[{e['id']}] ({e['kind']}) {e['summary']}" for e in evidence]
+    """Evidence for prompts: summaries first (all items), then data until the budget is used.
+    Entries with sensitive data are replaced by a stub (incident_core/guard.py)."""
+    lines = [f"[{e['id']}] ({e['kind']}) {clean_text(e['summary'])}" for e in evidence]
     text = "\n".join(lines)
     if include_data:
         for e in evidence:
             if e["kind"] == "summary" or not e.get("data"):
                 continue
-            chunk = f"\n\n[{e['id']}] data: {json.dumps(e['data'], default=str)}"
+            chunk = f"\n\n[{e['id']}] data: {json.dumps(clean_value(e['data']), default=str)}"
             if len(text) + len(chunk) > max_chars:
                 break
             text += chunk

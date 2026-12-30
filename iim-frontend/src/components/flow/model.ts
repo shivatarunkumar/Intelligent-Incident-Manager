@@ -1,6 +1,6 @@
 import type { AgentEvent } from "../../api/types";
 
-// The agent's real workflow (Sherlock/incident_core/graph.py), laid out as a U: investigate left→right, act right→left.
+// The agent's real workflow (Sherlock/incident_core/workflow.py), laid out as a U: investigate left→right, act right→left.
 export interface FlowNode {
   id: string;
   label: string;
@@ -49,7 +49,7 @@ export const EDGES: FlowEdge[] = [
 ];
 
 // Graph nodes that have no box of their own.
-const ALIASES: Record<string, string> = { close_no_incident: "intake" };
+const ALIASES: Record<string, string> = { close_no_incident: "intake", code_writer: "action_planner" };
 
 export type NodeStatus = "idle" | "active" | "done" | "error";
 
@@ -59,6 +59,7 @@ export interface NodeState {
   steps: number; // tool / LLM / decision events inside the node
   runs: number; // how many times the node ran (gatherers can run again)
   last: string | null;
+  guarded: number; // entries withheld from the LLM, plus calls or answers stopped
 }
 
 export interface FlowState {
@@ -78,7 +79,7 @@ export function nodeId(raw: string | null): string | null {
 /** Replays the events of one investigation into the state of every box in the diagram. */
 export function deriveFlow(events: AgentEvent[]): FlowState {
   const nodes: Record<string, NodeState> = {};
-  for (const n of NODES) nodes[n.id] = { status: "idle", duration: null, steps: 0, runs: 0, last: null };
+  for (const n of NODES) nodes[n.id] = { status: "idle", duration: null, steps: 0, runs: 0, last: null, guarded: 0 };
   let active: string | null = null;
   let loops = 0;
   if (events.length) nodes.source = { ...nodes.source, status: "done", last: "Error event picked up" };
@@ -103,6 +104,7 @@ export function deriveFlow(events: AgentEvent[]): FlowState {
       active = null;
     } else {
       n.steps += 1;
+      if (e.kind === "guard") n.guarded += Number(e.data?.withheld) || 1;
       n.last = e.message;
     }
   }

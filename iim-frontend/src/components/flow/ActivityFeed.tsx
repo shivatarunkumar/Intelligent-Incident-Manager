@@ -12,6 +12,7 @@ const ICON: Record<string, string> = {
   decision: "⚖",
   execution: "⚙",
   note: "•",
+  guard: "🛡",
   error: "✕",
 };
 

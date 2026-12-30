@@ -12,9 +12,12 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from incident_core.agents.investigator import make_investigator_node
+from google.adk import Workflow
+
+from incident_core import adk, guard
+from incident_core.agents.investigator import make_investigator_step
 from incident_core.config import AGENT_ROOT
-from incident_core.agents.log_analyst import make_log_analyst_node
+from incident_core.agents.log_analyst import make_log_analyst_step
 from incident_core.knowledge import Knowledge
 from incident_core.models import CATEGORIES
 from incident_core.report.writer import detail_file
@@ -59,18 +62,19 @@ class _OfflinePack:
 
 
 def run_eval(cfg: dict, pack, live: bool = False) -> dict:
+    guard.configure(cfg)
     knowledge = Knowledge(cfg["knowledge_dir"])
-    analyst = make_log_analyst_node(cfg, knowledge, _OfflinePack(pack, live))
-    investigator = make_investigator_node(cfg, knowledge)
+    # The real steps of the incident workflow, fed with recorded evidence instead of the gatherers.
+    workflow = Workflow(name="sherlock_eval", edges=[
+        ("START", adk.step("log_analyst", make_log_analyst_step(cfg, knowledge, _OfflinePack(pack, live))),
+         adk.step("investigator", make_investigator_step(cfg, knowledge)))])  # fmt: skip
     rows, confusion = [], Counter()
 
     for path in sorted(cases_dir(cfg).glob("*.json")):
         case = json.loads(path.read_text())
         evidence = [{**e, "signal": e.get("signal", e["kind"] in _SIGNAL_KINDS)} for e in case["evidence"]]
         state = {"incident_id": case["incident_id"], "event": case["event"], "evidence": evidence, "loops": 0}
-        out = analyst(state)
-        state.update(out, evidence=evidence + out["evidence"])
-        rc = investigator(state)["root_cause"]
+        rc = adk.run(workflow, state)["root_cause"]
         ok = rc["category"] == case["expected_category"]
         confusion[(case["expected_category"], rc["category"])] += 1
         rows.append({"case": case["incident_id"][:8], "expected": case["expected_category"], "got": rc["category"],

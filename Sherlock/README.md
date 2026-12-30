@@ -1,6 +1,6 @@
 # Sherlock
 
-Incident-response agent framework (LangGraph, local Ollama by default). The generic core is in `incident_core/`.
+Incident-response agent framework (Google ADK, local Ollama by default). The generic core is in `incident_core/`.
 Domain knowledge lives in a **domain pack** (`domains/`) and a **knowledge** folder (`knowledge/`).
 
 The first domain pack is **`dataflow_ingest`** (df-agent). It watches the GCS → Airflow (Composer 3) → Dataflow →
@@ -32,13 +32,13 @@ reads their names from `.env`.
 ## Repository
 | Path | What |
 |---|---|
-| `incident_core/` | Generic framework: graph, agents (gatherer, log analyst, investigator, planner, reviewers), policy, LLM factory, report, store, runner CLI |
+| `incident_core/` | Generic framework: ADK workflow, agents (gatherer, log analyst, investigator, planner, reviewers), policy, LLM factory, report, store, runner CLI |
 | `domains/dataflow_ingest/` | Domain pack: event parsing, GCP + Airflow + audit tools, executor (`RETRY_FILE`), change request |
 | `knowledge/` | System prompt, signatures, playbooks, policies, runbooks, BQ schemas |
 | `evals/` | Recorded incidents for `make agent-eval` |
 | `tests/` | Unit and scenario tests (no GCP, no LLM) |
 | `config.yaml` | Agent configuration (`${DFA_*}` from `.env`) |
-| `df-agent.md` | Design, safety model, report and change request (§23: the move to this repo, §24: brain → knowledge) |
+| `df-agent.md` | Design, safety model, report and change request (§23: the move to this repo, §24: brain → knowledge, §26: LangGraph → Google ADK) |
 
 ## Prerequisites
 Python 3.12, `gcloud` authenticated (application-default credentials) with permission to impersonate `dfa-agent`,

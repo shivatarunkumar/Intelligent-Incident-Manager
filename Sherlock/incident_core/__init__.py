@@ -1,1 +1,1 @@
-"""Generic, domain-agnostic incident-response agent core (LangGraph)."""
+"""Generic, domain-agnostic incident-response agent core (Google ADK)."""

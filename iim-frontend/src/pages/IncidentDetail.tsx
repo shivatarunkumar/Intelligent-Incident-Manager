@@ -4,12 +4,13 @@ import { Link, useParams } from "react-router-dom";
 import { fetchText, fileUrl, useIncident } from "../api/client";
 import type { Action, EvidenceItem, IncidentDetail as Incident } from "../api/types";
 import { ApproveDialog } from "../components/ApproveDialog";
+import { Guardrails } from "../components/Guardrails";
 import { DiffView } from "../components/DiffView";
 import { IncidentMarkdown } from "../components/MarkdownView";
 import { StatusBadge } from "../components/StatusBadge";
-import { dateTime, human, percent, shortId } from "../util/format";
+import { dateTime, dateTimeSeconds, gap, human, percent, shortId } from "../util/format";
 
-const TABS = ["Summary", "Report", "Change request", "Actions & approvals", "Evidence", "Trace", "History"] as const;
+const TABS = ["Summary", "Timeline", "Report", "Change request", "Actions & approvals", "Evidence", "Guardrails", "Trace", "History"] as const;
 type Tab = (typeof TABS)[number];
 
 export function IncidentDetail() {
@@ -17,6 +18,7 @@ export function IncidentDetail() {
   const { data: incident, isLoading, error } = useIncident(incidentId);
   const pending = incident?.actions.filter((a) => a.state === "PENDING" && a.decision === "NEEDS_HUMAN") ?? [];
   const [tab, setTab] = useState<Tab>("Summary");
+  const occurred = incident?.timeline.find((t) => t.key === "occurred");
 
   if (isLoading) return <div className="page"><p className="muted">Loading incident…</p></div>;
   if (error || !incident) return <div className="page"><p className="error">{(error as Error)?.message ?? "Not found"}</p></div>;
@@ -26,8 +28,8 @@ export function IncidentDetail() {
       <nav className="crumbs">
         <Link to="/">Dashboard</Link> / <Link to={`/apps/${appId}`}>{incident.app_name}</Link> / {shortId(incidentId)}
       </nav>
-      <header className="page-head">
-        <div>
+      <header className="page-head incident-head">
+        <div className="incident-title">
           <h1 className="job-id">Job {incident.incident_id}</h1>
           <p className="muted">{incident.subject ?? "—"} · {incident.title}</p>
           <div className="row wrap">
@@ -36,10 +38,14 @@ export function IncidentDetail() {
             <span className="chip">Confidence: <strong>{percent(incident.confidence)}</strong></span>
             <span className="chip">Severity: <strong>{incident.severity ?? "—"}</strong></span>
             <span className="chip">Source status: <strong>{human(incident.event_status)}</strong></span>
-            <span className="chip">Updated {dateTime(incident.updated_at)}</span>
+          </div>
+          <div className="incident-times">
+            {occurred && <span>Happened <strong>{dateTime(occurred.at)}</strong></span>}
+            <span>Created <strong>{dateTime(incident.created_at)}</strong></span>
+            <span>Updated <strong>{dateTime(incident.updated_at)}</strong></span>
           </div>
         </div>
-        <div className="col end">
+        <div className="row incident-buttons">
           <a className="btn" href={fileUrl(incidentId, "report.pdf")} target="_blank" rel="noreferrer">Open PDF report</a>
           <Link className="btn" to={`/apps/${appId}/live?incident=${incidentId}`}>Replay investigation</Link>
         </div>
@@ -62,6 +68,7 @@ export function IncidentDetail() {
 
       <section className="tab-body">
         {tab === "Summary" && <Summary incident={incident} />}
+        {tab === "Timeline" && <Timeline incident={incident} />}
         {tab === "Report" && (
           <div className="pdf-wrap">
             <iframe title="Incident report" src={fileUrl(incidentId, "report.pdf")} className="pdf" />
@@ -74,6 +81,7 @@ export function IncidentDetail() {
         {tab === "Change request" && <IncidentMarkdown incidentId={incidentId} name="change.md" />}
         {tab === "Actions & approvals" && <Actions incident={incident} />}
         {tab === "Evidence" && <Evidence incidentId={incidentId} />}
+        {tab === "Guardrails" && <Guardrails incidentId={incidentId} />}
         {tab === "Trace" && (
           <>
             <h3>Full report (text)</h3>
@@ -128,6 +136,32 @@ function Summary({ incident }: { incident: Incident }) {
           </>
         )}
       </div>
+    </div>
+  );
+}
+
+function Timeline({ incident }: { incident: Incident }) {
+  const items = incident.timeline;
+  return (
+    <div className="card">
+      <ol className="timeline">
+        {items.map((t, i) => {
+          const since = i > 0 ? gap(items[i - 1].at, t.at) : "";
+          return (
+            <li key={i} className={t.key}>
+              <div className="timeline-when">
+                <time dateTime={t.at}>{dateTimeSeconds(t.at)}</time>
+                {since && <div className="muted small">+{since}</div>}
+              </div>
+              <div className="timeline-what">
+                <div className="row wrap"><strong>{t.title}</strong>{t.status && <StatusBadge value={t.status} />}</div>
+                {t.detail && <div className="muted small">{t.detail}</div>}
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+      <p className="muted small">Times are in your local time zone.</p>
     </div>
   );
 }

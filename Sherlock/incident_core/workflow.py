@@ -1,31 +1,31 @@
-"""LangGraph incident workflow (see df-agent.md §4).
+"""The incident workflow, a Google ADK `Workflow` (see df-agent.md §4 and §26).
 
-intake ─┬─ (already handled) ─────────────────────────────────────────────────────────────▶ END
+intake ─┬─ (already handled) ─────────────────────────────────────────────────────────────▶ end
         ├─ (not an incident, e.g. job SUCCESS) → close_no_incident ───────────▶ report → record
         └─ [gatherers in parallel] → log_analyst → investigator ⇄ (more evidence, ≤ N rounds) → planner →
            (code_review) → action_review → executor → report → record
 
-Every node runs inside a traced span (incident_core.trace): start, end, duration and a one-line outcome.
+Every step runs inside a traced span (incident_core.trace): start, end, duration and a one-line outcome. The live monitor
+draws the steps by name (iim-frontend/src/components/flow/model.ts), so renaming one means changing it there too.
 """
 
 import logging
-import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-from langgraph.graph import END, START, StateGraph
+from google.adk import Workflow
+from google.adk.workflow import JoinNode
 
-from incident_core import artifacts
-from incident_core.agents.gatherer import make_gatherer_node
-from incident_core.agents.investigator import make_investigator_node, route_after_investigation
-from incident_core.agents.log_analyst import make_log_analyst_node
-from incident_core.agents.planner import make_planner_node, route_after_planning
-from incident_core.agents.reviewers import make_action_review_node, make_code_review_node
+from incident_core import adk, artifacts, guard
+from incident_core.agents.gatherer import make_gatherer_step
+from incident_core.agents.investigator import make_investigator_step, route_after_investigation
+from incident_core.agents.log_analyst import make_log_analyst_step
+from incident_core.agents.planner import make_planner_step, route_after_planning
+from incident_core.agents.reviewers import make_action_review_step, make_code_review_step
 from incident_core.knowledge import Knowledge
 from incident_core.llm import llm_label
 from incident_core.models import AUTO_APPROVED, NEEDS_HUMAN, REPORT
 from incident_core.report.writer import SNAPSHOT_KEYS, incident_dir, write_report
-from incident_core.state import IncidentState
 from incident_core.trace import tracer
 
 log = logging.getLogger(__name__)
@@ -33,43 +33,8 @@ ROLES = ("audit_agent", "gcp_agent", "investigator", "action_planner", "code_wri
 NO_INCIDENT = "NO_INCIDENT"
 
 
-def _outcome(out: dict) -> str:
-    """One-line summary of what a node produced, for the trace."""
-    parts = []
-    if out.get("evidence") is not None:
-        parts.append(f"{len(out['evidence'])} evidence item(s)")
-    if out.get("error_digest") is not None:
-        primary = out["error_digest"].get("primary")
-        parts.append(f"primary error {primary['kind'].upper()}" if primary else "no error lines found")
-    if out.get("verification"):
-        parts.append(f"verification {out['verification']['verdict']}")
-    if out.get("root_cause"):
-        rc = out["root_cause"]
-        parts.append(f"root cause {rc['category']} ({rc['confidence']:.2f})")
-    if out.get("plan") is not None:
-        parts.append(f"plan {[a['type'] for a in out['plan']]}")
-    if out.get("decisions") is not None:
-        parts.append("decisions " + ", ".join(f"{d['action_type']}={d['decision']}" for d in out["decisions"]))
-    if out.get("executed") is not None:
-        parts.append(f"executed {[(e['action_type'], e['status']) for e in out['executed']] or 'nothing'}")
-    if out.get("status"):
-        parts.append(f"status {out['status']}")
-    if out.get("report_paths"):
-        parts.append(f"report {out['report_paths'].get('report_pdf')}")
-    return "; ".join(parts) or "done"
-
-
-def traced(name: str, fn):
-    def wrapper(state: dict) -> dict:
-        with tracer().span(name, f"{name} started") as span:
-            out = fn(state) or {}
-            span["summary"] = _outcome(out)
-        return out
-
-    return wrapper
-
-
-def build_graph(cfg: dict, pack, store, checkpointer=None):
+def build_workflow(cfg: dict, pack, store) -> Workflow:
+    guard.configure(cfg)
     knowledge = Knowledge(cfg["knowledge_dir"])
     gatherers = pack.gatherers()
     gatherer_names = [g.name for g in gatherers]
@@ -89,12 +54,10 @@ def build_graph(cfg: dict, pack, store, checkpointer=None):
         tracer().event("intake", "decision", f"incident confirmed, severity {severity}; starting investigation")
         return {"duplicate": False, "severity": severity, "loops": 0}
 
-    def route_intake(state: dict):
+    def route_intake(state: dict) -> str:
         if state.get("duplicate"):
-            return END
-        if state.get("no_incident_reason"):
-            return "close_no_incident"
-        return gatherer_names  # fan-out: gatherers run in parallel; the investigator waits for all of them
+            return "duplicate"
+        return "no_incident" if state.get("no_incident_reason") else "investigate"
 
     def close_no_incident(state: dict) -> dict:
         reason = state["no_incident_reason"]
@@ -164,50 +127,61 @@ def build_graph(cfg: dict, pack, store, checkpointer=None):
         tracer().event("record", "note", f"recorded status {state['status']} in the incident store")
         return {}
 
-    nodes = {
-        "intake": intake,
-        "close_no_incident": close_no_incident,
-        **{g.name: make_gatherer_node(g, cfg) for g in gatherers},
-        "log_analyst": make_log_analyst_node(cfg, knowledge, pack),
-        "investigator": make_investigator_node(cfg, knowledge),
-        "action_planner": make_planner_node(cfg, knowledge, pack),
-        "code_reviewer": make_code_review_node(cfg, pack),
-        "action_reviewer": make_action_review_node(cfg, knowledge, pack),
-        "executor": executor,
-        "report_writer": report,
-        "record": record,
-    }
-    g = StateGraph(IncidentState)
-    for name, fn in nodes.items():
-        g.add_node(name, traced(name, fn))
+    step = adk.step
+    intake_node = step("intake", intake, route=route_intake)
+    closed = step("close_no_incident", close_no_incident)
+    gather = tuple(step(g.name, make_gatherer_step(g, cfg), parallel=True) for g in gatherers)
+    evidence_join = JoinNode(name="evidence_join")  # waits for all gatherers, in every round
+    collect = adk.gather_step("collect_evidence", gatherer_names)
+    log_analyst = step("log_analyst", make_log_analyst_step(cfg, knowledge, pack))
+    investigator = step("investigator", make_investigator_step(cfg, knowledge), route=route_after_investigation)
+    planner = step("action_planner", make_planner_step(cfg, knowledge, pack), route=route_after_planning)
+    code_reviewer = step("code_reviewer", make_code_review_step(cfg, pack))
+    action_reviewer = step("action_reviewer", make_action_review_step(cfg, knowledge, pack))
+    execute = step("executor", executor)
+    reporter = step("report_writer", report)
+    recorder = step("record", record)
 
-    g.add_edge(START, "intake")
-    # path_map lists each router's possible targets so get_graph() draws the real branches (make agent-graph)
-    g.add_conditional_edges("intake", route_intake, [END, "close_no_incident", *gatherer_names])
-    g.add_edge("close_no_incident", "report_writer")
-    g.add_edge(gatherer_names, "log_analyst")  # waits for all gatherers
-    g.add_edge("log_analyst", "investigator")
-    g.add_conditional_edges(
-        "investigator",
-        lambda s: gatherer_names if route_after_investigation(s) == "more_evidence" else "action_planner",
-        [*gatherer_names, "action_planner"],
+    return Workflow(
+        name=adk.APP_NAME,
+        edges=[
+            ("START", intake_node),
+            (intake_node, {"duplicate": skip_duplicate, "no_incident": closed, "investigate": gather}),
+            (gather, evidence_join, collect, log_analyst, investigator),
+            (investigator, {"more_evidence": gather, "plan": planner}),
+            (planner, {"code_review": code_reviewer, "review": action_reviewer}),
+            (code_reviewer, action_reviewer, execute, reporter, recorder),
+            (closed, reporter),
+        ],
     )
-    g.add_conditional_edges(
-        "action_planner",
-        lambda s: "code_reviewer" if route_after_planning(s) == "code_review" else "action_reviewer",
-        ["code_reviewer", "action_reviewer"],
-    )
-    g.add_edge("code_reviewer", "action_reviewer")
-    g.add_edge("action_reviewer", "executor")
-    g.add_edge("executor", "report_writer")
-    g.add_edge("report_writer", "record")
-    g.add_edge("record", END)
-    return g.compile(checkpointer=checkpointer)
 
 
-def sqlite_checkpointer(cfg: dict):
-    from langgraph.checkpoint.sqlite import SqliteSaver
+def skip_duplicate():
+    """End of the run for an incident that was already handled."""
 
-    path = Path(cfg["state_dir"]) / "checkpoints.sqlite"
+
+def run_workflow(cfg: dict, pack, store, state: dict, session_service=None, session_id: str = None) -> dict:
+    """Runs one incident through the workflow. state: {incident_id, event, force}. Returns the final state."""
+    return adk.run(build_workflow(cfg, pack, store), state, session_service, session_id)
+
+
+def sqlite_sessions(cfg: dict):
+    """ADK sessions on disk (.state/sessions.sqlite): every step's output and state changes, one session per run."""
+    from google.adk.sessions.sqlite_session_service import SqliteSessionService
+
+    path = Path(cfg["state_dir"]) / "sessions.sqlite"
     path.parent.mkdir(parents=True, exist_ok=True)
-    return SqliteSaver(sqlite3.connect(str(path), check_same_thread=False))
+    return SqliteSessionService(str(path))
+
+
+def to_mermaid(workflow: Workflow) -> str:
+    """The workflow as a Mermaid diagram, from its real nodes and edges. Dashed arrows are conditional."""
+    ids = {"__START__": "start_node"}  # `start`/`end` are reserved words in Mermaid
+    lines = ["graph TD;"]
+    for n in workflow.graph.nodes:
+        node_id = ids.setdefault(n.name, n.name)
+        lines.append(f"\t{node_id}([start])" if node_id == "start_node" else f"\t{node_id}({n.name})")
+    for e in workflow.graph.edges:
+        arrow = f"-. {e.route} .->" if e.route is not None else "-->"
+        lines.append(f"\t{ids[e.from_node.name]} {arrow} {ids[e.to_node.name]};")
+    return "\n".join(lines) + "\n"

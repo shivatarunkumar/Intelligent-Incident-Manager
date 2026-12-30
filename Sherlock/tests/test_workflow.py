@@ -1,9 +1,9 @@
-"""End-to-end graph scenarios in rules-only mode (no LLM, no GCP)."""
+"""End-to-end workflow scenarios in rules-only mode (no LLM, no GCP)."""
 
 from pathlib import Path
 
-from incident_core.graph import build_graph
 from incident_core.models import AUTO_APPROVED, NEEDS_HUMAN, REPORT
+from incident_core.workflow import run_workflow
 
 from tests.fakes import FakePack, failed_quota_payload, local_store, rejected_header_payload
 
@@ -12,8 +12,7 @@ def run(cfg, pack, payload, force=False):
     store = local_store(cfg)
     pack.attach_store(store)
     event = pack.event(payload)
-    graph = build_graph(cfg, pack, store)
-    return graph.invoke({"incident_id": event["incident_id"], "event": event, "force": force}), store
+    return run_workflow(cfg, pack, store, {"incident_id": event["incident_id"], "event": event, "force": force}), store
 
 
 def test_quota_failure_is_retried_automatically(cfg):
@@ -138,10 +137,11 @@ def test_llm_data_quality_without_failed_checks_is_rejected(cfg, monkeypatch):
     """Guard: a model claiming DATA_QUALITY for a FAILED job with no failed checks is overruled."""
     from incident_core.agents import investigator as inv
     from incident_core.models import RootCauseOut
+    from tests.fakes import scripted
 
-    monkeypatch.setattr(inv, "get_llm", lambda cfg, role: object())
-    monkeypatch.setattr(inv, "structured", lambda *a, **k: RootCauseOut(
-        category="DATA_QUALITY", summary="The data is incomplete and contains errors", evidence_refs=["gcp-2"], confidence=0.8))
+    llm = scripted(RootCauseOut(category="DATA_QUALITY", summary="The data is incomplete and contains errors",
+                                evidence_refs=["gcp-2"], confidence=0.8).model_dump_json())  # fmt: skip
+    monkeypatch.setattr(inv, "get_llm", lambda cfg, role: llm)
     payload = failed_quota_payload("job-guard")
     payload["dataflow"]["error_messages"] = []
     pack = FakePack(cfg)

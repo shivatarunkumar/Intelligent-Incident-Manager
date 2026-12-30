@@ -68,7 +68,7 @@ agent-eval-add: ## Save an incident as an eval case: make agent-eval-add INCIDEN
 	@test -n "$(INCIDENT)" -a -n "$(EXPECTED)" || { echo "Usage: make agent-eval-add INCIDENT=<id> EXPECTED=<CATEGORY>"; exit 1; }
 	cd $(SHERLOCK) && $(AGENT_PYTHON) -m incident_core.runner eval-add --incident $(INCIDENT) --expected $(EXPECTED) --note "$(NOTE)"
 
-agent-graph: ## Draw the agent workflow to Sherlock/graph.mmd (offline); PNG=1 also renders graph.png via mermaid.ink
+agent-graph: ## Draw the agent workflow to Sherlock/graph.mmd; PNG=1 also renders graph.png locally (needs Node.js)
 	cd $(SHERLOCK) && $(AGENT_PYTHON) -m incident_core.runner graph $(if $(PNG),--png,)
 
 agent-approve: agent-env-check ## Approve pending non-code actions (e.g. retries): make agent-approve INCIDENT=<job_id>

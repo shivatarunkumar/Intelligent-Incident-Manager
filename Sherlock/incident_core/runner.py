@@ -2,7 +2,7 @@
 
   python -m incident_core.runner listen            # long-running, one incident at a time
   python -m incident_core.runner once              # at most one pending event
-  python -m incident_core.runner replay --ref JOB  # rebuild the event from the audit tables and run the graph
+  python -m incident_core.runner replay --ref JOB  # rebuild the event from the audit tables and run the workflow
   python -m incident_core.runner approve --incident JOB                       # interactive y/N per pending action
   python -m incident_core.runner approve --incident JOB --action 12 --decision approve --actor "Tarun" --json
   python -m incident_core.runner knowledge-check
@@ -13,6 +13,8 @@ import getpass
 import importlib
 import json
 import logging
+import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -23,13 +25,13 @@ from incident_core.config import load_config
 from incident_core.db import Database
 from incident_core.events import IDLE, INVESTIGATING, LiveEvents
 from incident_core.knowledge import Knowledge
-from incident_core.graph import build_graph, sqlite_checkpointer
 from incident_core.models import NEEDS_HUMAN
 from incident_core.policy import PolicyEngine
 from incident_core.report.writer import detail_file, details_dir
 from incident_core.store import (BLOCKED, EXECUTED, FAILED, REJECTED_BY_HUMAN, CompositeStore, LocalIncidentStore,
                                  PostgresIncidentStore)
-from incident_core.trace import end_trace, set_event_sink, start_trace
+from incident_core.trace import end_trace, set_event_sink, set_guard_sink, start_trace
+from incident_core.workflow import build_workflow, run_workflow, sqlite_sessions, to_mermaid
 
 log = logging.getLogger("df-agent")
 
@@ -63,12 +65,14 @@ def start_live(cfg: dict):
         return None
     live = LiveEvents(Database(cfg["database_url"]), cfg["app"]["id"]).start(cfg.get("live_events_retention_days", 30))
     set_event_sink(live.emit)
+    set_guard_sink(live.llm_call)
     return live
 
 
 def stop_live(live) -> None:
     if live is not None:
         set_event_sink(None)
+        set_guard_sink(None)
         live.stop()
 
 
@@ -76,18 +80,15 @@ def run_incident(cfg, pack, store, event: dict, force: bool = False, live=None) 
     incident_id = event["incident_id"]
     if live is not None:
         live.status(INVESTIGATING, incident_id)
-    graph = build_graph(cfg, pack, store, checkpointer=sqlite_checkpointer(cfg))
-    thread = f"{incident_id}:{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}"
+    session_id = f"{incident_id}:{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}"
     trace = start_trace(incident_id, str(details_dir(cfg, incident_id)), cfg["logging"].get("save_llm_io", True))
     log.info("=" * 100)
     log.info("INCIDENT %s | %s | trace: %s", incident_id, event.get("title"), trace.path)
     log.info("=" * 100)
     started = time.monotonic()
     try:
-        result = graph.invoke(
-            {"incident_id": incident_id, "event": event, "force": force},
-            config={"configurable": {"thread_id": thread}, "recursion_limit": 60},
-        )
+        result = run_workflow(cfg, pack, store, {"incident_id": incident_id, "event": event, "force": force},
+                              session_service=sqlite_sessions(cfg), session_id=session_id)  # fmt: skip
         rc = result.get("root_cause") or {}
         executed = [f"{e['action_type']}:{e['status']}" for e in result.get("executed") or []]
         log.info("-" * 100)
@@ -288,17 +289,27 @@ def cmd_knowledge_check(cfg) -> int:
 
 
 def cmd_graph(cfg, pack, out: str, png: bool):
-    """Export the compiled workflow as Mermaid (offline); PNG rendering uses the mermaid.ink web API."""
-    drawable = build_graph(cfg, pack, LocalIncidentStore(cfg["state_dir"])).get_graph()
-    mermaid = drawable.draw_mermaid()
+    """Export the workflow as Mermaid, and optionally as a PNG. Both are made on this machine."""
+    mermaid = to_mermaid(build_workflow(cfg, pack, LocalIncidentStore(cfg["state_dir"])))
     path = Path(out)
     path.write_text(mermaid)
     print(mermaid)
     print(f"wrote {path.resolve()}")
     if png:
         png_path = path.with_suffix(".png")
-        drawable.draw_mermaid_png(output_file_path=str(png_path))
+        render_png(path, png_path)
         print(f"wrote {png_path.resolve()}")
+
+
+def render_png(source: Path, target: Path):
+    """Render on this machine with mermaid-cli through npx (needs Node.js; the first run downloads the tool)."""
+    npx = shutil.which("npx")
+    if npx is None:
+        sys.exit(f"PNG not rendered: npx was not found, install Node.js. {source} is up to date.")
+    command = [npx, "-y", "@mermaid-js/mermaid-cli", "-i", str(source), "-o", str(target), "-b", "white"]
+    code = subprocess.run(command).returncode
+    if code != 0:
+        sys.exit(f"PNG not rendered: mermaid-cli failed (exit {code}, output above). {source} is up to date.")
 
 
 def configure_logging(cfg: dict):
@@ -306,8 +317,11 @@ def configure_logging(cfg: dict):
     settings = cfg.get("logging", {})
     logging.basicConfig(level=getattr(logging, settings.get("level", "INFO")),
                         format="%(asctime)s %(levelname)-5s %(message)s", datefmt="%H:%M:%S")  # fmt: skip
-    for noisy in ("httpx", "httpcore", "google", "urllib3", "langchain", "langgraph"):
+    for noisy in ("httpx", "httpcore", "google", "urllib3", "google_adk", "LiteLLM"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
+    # ADK prints a traceback for every failed node, including an invalid LLM answer that we retry. The trace reports
+    # both, and a real failure still raises.
+    logging.getLogger("google_adk.google.adk.workflow._node_runner").setLevel(logging.CRITICAL)
     # Each LLM call is already traced (role, purpose, duration, validity); hide the raw HTTP request lines.
     logging.captureWarnings(True)
     logging.getLogger("py.warnings").setLevel(logging.ERROR)
@@ -331,7 +345,7 @@ def main(argv=None):
     sub.add_parser("knowledge-check")
     graph = sub.add_parser("graph", help="export the agent workflow as a Mermaid diagram")
     graph.add_argument("--out", default="graph.mmd")
-    graph.add_argument("--png", action="store_true", help="also render a PNG (sends the diagram text to mermaid.ink)")
+    graph.add_argument("--png", action="store_true", help="also render a PNG with mermaid-cli (needs Node.js)")
     ev =sub.add_parser("eval", help="replay recorded incident cases and report accuracy")
     ev.add_argument("--live", action="store_true", help="also run live verification tools (GCP calls)")
     ev_add = sub.add_parser("eval-add", help="save an investigated incident as an eval case")

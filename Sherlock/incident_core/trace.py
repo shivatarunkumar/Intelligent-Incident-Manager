@@ -21,15 +21,22 @@ from pathlib import Path
 log = logging.getLogger("df-agent.trace")
 
 # Kinds shown in the report / trace.md (everything is kept in trace.jsonl).
-REPORT_KINDS = ("start", "end", "tool", "llm", "signature", "decision", "execution", "note", "error")
+REPORT_KINDS = ("start", "end", "tool", "llm", "signature", "decision", "execution", "note", "guard", "error")
 
 # Live monitor (incident_core/events.py): called with (incident_id, record) for every step; None = off.
 _event_sink = None
+# LLM audit (incident_core/guard.py): called with (incident_id, record) for every model call; None = file only.
+_guard_sink = None
 
 
 def set_event_sink(sink) -> None:
     global _event_sink
     _event_sink = sink
+
+
+def set_guard_sink(sink) -> None:
+    global _guard_sink
+    _guard_sink = sink
 
 
 class Tracer:
@@ -42,6 +49,7 @@ class Tracer:
         self.save_llm_io = save_llm_io
         self.started = time.monotonic()
         self.llm_calls = 0
+        self.guarded_calls = 0
         self._lock = threading.Lock()
 
     def event(self, node: str, kind: str, message: str, duration_s: float = None, level=logging.INFO, **data):
@@ -96,6 +104,29 @@ class Tracer:
                    level=logging.INFO if error is None else logging.WARNING,
                    prompt_chars=len(system) + len(user), file=str(file) if file else None)  # fmt: skip
 
+    def guard_record(self, record: dict) -> None:
+        """Audit of one model call: details/llm_calls.jsonl, the llm_calls table, and a trace line if anything was found."""
+        with self._lock:
+            self.guarded_calls += 1
+            with (self.dir / "llm_calls.jsonl").open("a") as f:
+                f.write(json.dumps(record, default=str) + "\n")
+        if _guard_sink is not None:
+            try:
+                _guard_sink(self.incident_id, record)
+            except Exception:  # noqa: BLE001 - the file above has it
+                log.warning("could not queue the LLM audit record; it is in %s", self.dir / "llm_calls.jsonl")
+        verdict, types = record["verdict"], ", ".join(record["findings"])
+        if verdict == "WITHHELD":
+            message, level = f"guardrail: {record['withheld']} entr{'y' if record['withheld'] == 1 else 'ies'} withheld from the LLM ({types})", logging.INFO
+        elif verdict == "BLOCKED":
+            message, level = f"guardrail: LLM call blocked: {record['reason']}", logging.WARNING
+        elif verdict == "OUTPUT_REJECTED":
+            message, level = f"guardrail: LLM answer rejected ({types})", logging.WARNING
+        else:
+            return
+        self.event(record["role"], "guard", message, level=level, verdict=verdict, withheld=record["withheld"],
+                   findings=record["findings"])  # fmt: skip
+
     def records(self) -> list:
         if not self.path.exists():
             return []
@@ -105,6 +136,7 @@ class Tracer:
 class _NullTracer(Tracer):
     def __init__(self):  # noqa: D401 - no files, console only
         self.incident_id, self.short, self.llm_calls, self.save_llm_io = "-", "-", 0, False
+        self.guarded_calls = 0
         self.started = time.monotonic()
         self._lock = threading.Lock()
 
@@ -112,6 +144,9 @@ class _NullTracer(Tracer):
         log.log(level, "[-] %-16s %s", node, message)
 
     def llm_call(self, *args, **kwargs):
+        pass
+
+    def guard_record(self, record):
         pass
 
     def records(self):
@@ -135,7 +170,7 @@ def start_trace(incident_id: str, out_dir: str, save_llm_io: bool = True) -> Tra
     out = Path(out_dir)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     history = out / "history"
-    for old in (out / "trace.jsonl", out / "llm"):
+    for old in (out / "trace.jsonl", out / "llm_calls.jsonl", out / "llm"):
         if old.exists():
             history.mkdir(parents=True, exist_ok=True)
             old.rename(history / f"{old.stem}.{stamp}{old.suffix}")

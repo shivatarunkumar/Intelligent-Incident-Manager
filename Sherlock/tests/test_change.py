@@ -8,7 +8,7 @@ from incident_core.trace import start_trace, end_trace
 
 from tests.fakes import (PERMISSION_TRACEBACK, WORKFLOW_FAILED, FakePack, airflow_launch_failed_payload,
                          failed_quota_payload, rejected_header_payload)  # fmt: skip
-from tests.test_graph import UNICODE_TRACEBACK, run
+from tests.test_workflow import UNICODE_TRACEBACK, run
 
 
 def folder(result) -> Path:

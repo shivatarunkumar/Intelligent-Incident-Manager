@@ -1,0 +1,11 @@
+{
+	"folders": [
+		{
+			"path": "../../dataflow-agent"
+		},
+		{
+			"path": ".."
+		}
+	],
+	"settings": {}
+}

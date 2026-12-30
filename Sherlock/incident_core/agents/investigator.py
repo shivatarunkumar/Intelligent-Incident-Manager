@@ -6,6 +6,7 @@ import json
 import logging
 
 from incident_core.agents.common import CATEGORY_GUIDE, event_brief, evidence_text
+from incident_core.guard import clean_text
 from incident_core.knowledge import Knowledge
 from incident_core.errors import describe
 from incident_core.llm import get_llm, structured
@@ -47,11 +48,11 @@ def _guard(rc: dict, event: dict, matches: list, digest: dict, valid_ids: set) -
     return notes
 
 
-def make_investigator_node(cfg: dict, knowledge: Knowledge):
+def make_investigator_step(cfg: dict, knowledge: Knowledge):
     limits = cfg["limits"]
     decisive_at = float(knowledge.policies.get("signature_override_confidence", 0.85))
 
-    def node(state: dict) -> dict:
+    async def step(ctx, state: dict) -> dict:
         event, ev = state["event"], state.get("evidence", [])
         loops = state.get("loops", 0)
         digest = state.get("error_digest") or {"entries": [], "text": "no error found", "primary": None}
@@ -68,15 +69,16 @@ def make_investigator_node(cfg: dict, knowledge: Knowledge):
 
         facts_block = (
             f"INCIDENT:\n{event_brief(event)}\n\n"
-            f"ERROR DIGEST (deterministic, most specific first):\n{digest['text']}\n\n"
+            f"ERROR DIGEST (deterministic, most specific first):\n{clean_text(digest['text'])}\n\n"
             f"VALIDATION: failed checks = {event.get('facts', {}).get('failed_checks') or 'none'}\n\n"
-            + (f"VERIFIED HYPOTHESIS: {verification['verdict']} - {verification['summary']} [{verification['evidence_id']}]\n\n" if verification else "")
+            + (f"VERIFIED HYPOTHESIS: {verification['verdict']} - {clean_text(verification['summary'])} [{verification['evidence_id']}]\n\n" if verification else "")
             + (f"KNOWN FAILURE MATCHED: {top['id']} → {top['category']} (confidence {top['confidence']}"
                f"{', DECIDED - explain it, do not change it' if decisive else ', a hint only'}), matched in {top['matched_in']}\n\n" if top else "")
             + f"RUNBOOK:\n{knowledge.runbooks(runbook_keys, 3500)}\n\n"
             f"OTHER EVIDENCE (summaries):\n{evidence_text([e for e in ev if e['kind'] != 'error_digest'], 4000, include_data=False)}"
         )  # fmt: skip
-        out = structured(
+        out = await structured(
+            ctx,
             get_llm(cfg, "investigator"),
             RootCauseOut,
             SYSTEM.format(categories=CATEGORY_GUIDE, system=knowledge.system[:2500]),
@@ -146,8 +148,8 @@ def make_investigator_node(cfg: dict, knowledge: Knowledge):
             "notes": notes,
         }
 
-    return node
+    return step
 
 
-def route_after_investigation(state: dict):
+def route_after_investigation(state: dict) -> str:
     return "more_evidence" if state.get("evidence_requests") else "plan"

@@ -21,10 +21,10 @@ def signal_sources(event: dict, ev: list) -> list:
     return [("event", event.get("text", ""))] + [(e["id"], e.get("data")) for e in ev if e.get("signal") and e["kind"] != "error_digest"]
 
 
-def make_log_analyst_node(cfg: dict, knowledge: Knowledge, pack):
+def make_log_analyst_step(cfg: dict, knowledge: Knowledge, pack):
     max_chars = cfg["limits"]["evidence_item_max_chars"]
 
-    def node(state: dict) -> dict:
+    def step(state: dict) -> dict:
         event, ev = state["event"], state.get("evidence", [])
         sources = signal_sources(event, ev)
         digest = build_digest(sources)
@@ -100,4 +100,4 @@ def make_log_analyst_node(cfg: dict, knowledge: Knowledge, pack):
             "verification": verification or state.get("verification"),
         }
 
-    return node
+    return step

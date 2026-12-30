@@ -102,6 +102,11 @@ export function AgentFlow({ flow, onSelect, selected }: {
               {s.status === "error" && <text className="icon bad" textAnchor="middle" y="5">✕</text>}
               {s.status === "active" && <circle r="7" className="spinner" />}
             </g>
+            {s.guarded > 0 && (
+              <text x={W - 10} y={H - 10} textAnchor="end" className="guarded">
+                🛡 {s.guarded}<title>{`Guardrail: ${s.guarded} withheld or stopped`}</title>
+              </text>
+            )}
             {s.status === "done" && s.duration !== null && n.id !== "source" && (
               <text x={W / 2} y={H + 15} textAnchor="middle" className="took">{duration(s.duration)}</text>
             )}

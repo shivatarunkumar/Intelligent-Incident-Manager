@@ -31,6 +31,7 @@ ingestion pipeline).
 | Applications | The agent registers itself: `APP_ID=demo-agent`, `APP_NAME=Demo-Agent` in Sherlock's `.env`; it upserts its application row on start. |
 | Approval | The UI executes immediately: the user types their name, the API runs Sherlock's approval (policy re-check, then execute), and records who did it. Reject is recorded too. |
 | Old incidents | Not imported; the DB starts empty. |
+| Agent framework | **Google ADK 2.x** (replaced LangGraph on 2026-12-30, with no change to the API, database or UI). Design: `Sherlock/df-agent.md` §26. |
 | Live monitoring | Every trace event the agent already produces (node, kind, message, duration) is also written to Postgres `agent_events` and announced with `NOTIFY`. The API streams them to the browser with Server-Sent Events (`LISTEN`, no polling). The agent also reports a heartbeat and what it's doing (idle / investigating `<incident>`). |
 
 ## 3. Architecture
@@ -43,7 +44,7 @@ ingestion pipeline).
  approve (CLI or API) ◀── subprocess: runner approve ───────────────────────┘                  approve / reject
 ```
 - **The API never executes GCP actions itself.** It calls Sherlock's own CLI for approvals, so policy checks, the
-  executor and the agent's credentials stay in one place, and the API's venv stays small (no LangGraph or GCP SDKs
+  executor and the agent's credentials stay in one place, and the API's venv stays small (no Google ADK or GCP SDKs
   except `google-cloud-storage` for reading `gs://` reports).
 - **Known limitation:** approvals run Sherlock on the API's machine (`SHERLOCK_DIR`). When applications' agents run
   elsewhere (pods), the next step is "approval requested" rows in Postgres that each agent executes. The schema
@@ -99,7 +100,7 @@ backend/
 | `GET /api/health` | API + DB status |
 | `GET /api/applications` | apps with counts: total, awaiting approval, auto-resolved, errors, last incident, last seen |
 | `GET /api/applications/{app_id}/incidents?status=&category=&q=&limit=&offset=` | incident list |
-| `GET /api/incidents/{id}` | incident + snapshot (root cause, investigation path, plan) + actions + approvals + runs |
+| `GET /api/incidents/{id}` | incident + snapshot (root cause, investigation path, plan) + actions + approvals + runs + `timeline` (see §7b) |
 | `GET /api/incidents/{id}/files/{name}` | `report.pdf`, `change.md`, `report.md`, `evidence.json`, `trace.md`, `review.md`, `change_request.json` (streamed from local or GCS) |
 | `POST /api/incidents/{id}/actions/{action_id}/approve` `{actor, comment}` | approval result (DONE / FAILED / BLOCKED by policy) |
 | `POST /api/incidents/{id}/actions/{action_id}/reject` `{actor, comment}` | recorded rejection |
@@ -117,7 +118,7 @@ browser's PDF viewer for `report.pdf`. Plain CSS with light/dark themes. Vite de
 |---|---|
 | **Dashboard** `/` | One card per application: name, last seen, counts (awaiting approval highlighted), latest incident. |
 | **Incident manager** `/apps/:appId` | Table: time, subject (file), status, category, severity, confidence, pending approvals. Filters (status, category), search, newest first. "Awaiting approval" quick filter. |
-| **Incident** `/apps/:appId/incidents/:id` | Header: status, severity, category, confidence, subject, times. Tabs: **Summary** (root cause, failing layer and investigation path, what the agent did), **Report** (PDF viewer + download), **Change request** (rendered `change.md`), **Actions & approvals** (each action with decision and reasons; Approve / Reject buttons on pending ones open a dialog asking for your name and an optional comment; history of approvals), **Evidence**, **Trace**. |
+| **Incident** `/apps/:appId/incidents/:id` | Header: status, severity, category, confidence, subject, times. Tabs: **Summary** (root cause, failing layer and investigation path, what the agent did), **Timeline** (§7b), **Report** (PDF viewer + download), **Change request** (rendered `change.md`), **Actions & approvals** (each action with decision and reasons; Approve / Reject buttons on pending ones open a dialog asking for your name and an optional comment; history of approvals), **Evidence**, **Trace**. |
 
 | **Live monitor** `/apps/:appId/live` | See §7a. Also reachable from the dashboard card ("Agent: investigating …" badge) and from an incident ("Watch / replay run"). |
 
@@ -138,7 +139,7 @@ Root Makefile targets: `web-install`, `web` (:5173), `web-build`.
  │ 12:04:29 audit_agent tool get_validation… ✓ │ 3 tool calls · 1.8 s                                         │
  └─────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┘
 ```
-- **Flow diagram** (SVG, laid out from the real LangGraph nodes): the active node pulses, finished nodes turn green
+- **Flow diagram** (SVG, laid out from the real workflow steps): the active node pulses, finished nodes turn green
   with their duration, the edge being taken animates (moving dashes), an error turns the node red. Parallel
   gatherers light up together; the investigator → gatherers loop animates when it asks for more evidence. Each node
   shows the systems it touches (BigQuery, Airflow, Dataflow, Logging, GCS, LLM).
@@ -148,6 +149,26 @@ Root Makefile targets: `web-install`, `web` (:5173), `web-build`.
   when a run ends it shows the outcome (status, root cause, link to the incident) and returns to "Waiting for
   incidents". The last few runs are listed underneath.
 - **Replay:** any finished incident can be played back in the same view from its stored events (speed 1× / 4× / instant).
+
+### 7b. Incident timeline
+The Timeline tab lists what happened to an incident, oldest first, with the time since the previous step. The header
+also shows when the failure happened and when the incident was created. `backend/app/timeline.py` builds it on each
+request from data already stored, so there is no migration and older incidents have it too:
+
+| Step | Time comes from |
+|---|---|
+| File uploaded | `file.generation` in the source event (GCS uses the upload time in microseconds; ignored if implausible) |
+| Job registered, Airflow tasks, first Dataflow error, job failed / rejected | source event in `incidents.snapshot` |
+| Incident raised | `published_at` of the source event (missing after a replay, which rebuilds the event from the audit tables) |
+| Investigation started, duplicate event skipped | `agent_events` (pruned after 30 days, so older incidents don't show it) |
+| Investigation finished / failed | `incident_runs` rows written by `df-agent` |
+| Incident created in IIM | `incidents.created_at`: the row is written when the first investigation finishes |
+| Approved / rejected by a person | `approvals` |
+
+### 7c. LLM guardrails
+Log entries with passwords or customer data are withheld from the LLM, and every LLM call is checked and audited
+(`llm_calls`, migration 003). `GET /api/incidents/{id}/llm-calls` feeds the Guardrails tab: each call, its verdict, and the
+prompt exactly as it was sent. Design: `Sherlock/df-agent.md` §27.
 
 ## 8. Makefile (repo root) and running it locally
 One Makefile at the repo root runs every part; nothing is run from inside a sub-folder. Each part has its own

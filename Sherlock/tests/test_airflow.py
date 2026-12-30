@@ -9,7 +9,7 @@ from incident_core.knowledge import Knowledge
 from incident_core.signatures import match_signatures
 
 from tests.fakes import FakePack, airflow_launch_failed_payload, airflow_orchestration, failed_quota_payload
-from tests.test_graph import UNICODE_TRACEBACK, run
+from tests.test_workflow import UNICODE_TRACEBACK, run
 
 DATAFLOW_FAILED_LOG = """[2026-11-03, 10:09:40 UTC] {dataflow.py:1012} INFO - Google Cloud DataFlow job ingest-job-unicode is state: JOB_STATE_FAILED
 [2026-11-03, 10:09:40 UTC] {taskinstance.py:3311} ERROR - Task failed with exception

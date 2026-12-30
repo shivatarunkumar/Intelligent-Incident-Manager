@@ -1,9 +1,11 @@
 """Code-review agent and action-review agent."""
 
+import asyncio
 import json
 import subprocess
 
 from incident_core.agents.common import event_brief, evidence_text
+from incident_core.guard import clean_root_cause, clean_text, clean_value
 from incident_core.llm import get_llm, structured
 from incident_core.models import AUTO_APPROVED, NEEDS_HUMAN, ActionReviewOut, CodeReviewOut
 from incident_core.policy import PolicyEngine
@@ -21,27 +23,30 @@ def git_apply_check(repo_root: str, patch: str) -> dict:
         return {"applies": False, "output": f"git apply --check could not run: {exc}"}
 
 
-def make_code_review_node(cfg: dict, pack):
-    def node(state: dict) -> dict:
+def make_code_review_step(cfg: dict, pack):
+    async def step(ctx, state: dict) -> dict:
         reviews = []
         llm = get_llm(cfg, "code_reviewer")
         for action in state.get("plan", []):
             if action["type"] != "PROPOSE_CODE_CHANGE":
                 continue
             patch = action.get("patch")
-            check = git_apply_check(pack.repo_root(), patch) if patch and pack.repo_root() else None
-            out = structured(
+            check = await asyncio.to_thread(git_apply_check, pack.repo_root(), patch) if patch and pack.repo_root() else None
+            shown = clean_text(patch, code=True) if patch else "(none - description only)"
+            out = await structured(
+                ctx,
                 llm,
                 CodeReviewOut,
                 "You are a strict code reviewer. Judge whether the proposed change fixes the root cause with minimal "
                 "scope, has tests, and does not delete data, files or infrastructure. If only a description is given, "
                 "judge whether it is specific enough to implement (otherwise INSUFFICIENT).",
-                f"Root cause:\n{json.dumps(state['root_cause'], default=str)}\n\n"
-                f"Proposal:\n{action['description']}\nSteps: {action.get('steps')}\n\n"
-                f"Patch:\n{patch or '(none - description only)'}\n\n"
+                f"Root cause:\n{json.dumps(clean_root_cause(state['root_cause']), default=str)}\n\n"
+                f"Proposal:\n{clean_text(action['description'])}\nSteps: {clean_value(action.get('steps'))}\n\n"
+                f"Patch:\n{shown}\n\n"
                 f"git apply --check: {json.dumps(check) if check else 'n/a'}",
                 role="code_reviewer",
                 purpose="review_change",
+                trusted=shown.split("\n"),
             )
             review = out.model_dump() if out else {"verdict": "INSUFFICIENT", "comments": ["LLM review unavailable"], "risk": "MEDIUM"}
             if check and not check["applies"]:
@@ -53,11 +58,11 @@ def make_code_review_node(cfg: dict, pack):
                            f"{', git apply ok' if check and check['applies'] else ''}): {'; '.join(review['comments'])[:200]}")  # fmt: skip
         return {"code_review": {"reviews": reviews}}
 
-    return node
+    return step
 
 
-def make_action_review_node(cfg: dict, knowledge, pack):
-    def node(state: dict) -> dict:
+def make_action_review_step(cfg: dict, knowledge, pack):
+    async def step(ctx, state: dict) -> dict:
         event, rc = state["event"], state["root_cause"]
         engine = PolicyEngine(knowledge.policies, pack.config_values())
         decisions, notes = [], []
@@ -67,7 +72,7 @@ def make_action_review_node(cfg: dict, knowledge, pack):
             facts = {}
             if engine.is_executable(action["type"]):
                 try:
-                    facts = pack.policy_facts(action, event, rc)
+                    facts = await asyncio.to_thread(pack.policy_facts, action, event, rc)
                     tracer().event("action_reviewer", "note", f"policy facts for {action['type']}: {facts}", facts=facts)
                 except Exception as exc:
                     notes.append(f"action_review: could not compute policy facts ({exc})")
@@ -80,13 +85,15 @@ def make_action_review_node(cfg: dict, knowledge, pack):
 
         # 2) LLM second opinion: may only downgrade AUTO_APPROVED -> NEEDS_HUMAN.
         llm = get_llm(cfg, "action_reviewer")
-        out = structured(
+        plan = [{k: v for k, v in a.items() if k != "patch"} for a in state.get("plan", [])]  # the code reviewer reads the patch
+        out = await structured(
+            ctx,
             llm,
             ActionReviewOut,
             "You review an incident action plan before execution. Reject (approve=false) any action that the evidence "
             "does not justify, that could lose or change data, or that repeats something that already failed.",
-            f"Incident:\n{event_brief(event)}\n\nRoot cause:\n{json.dumps(rc, default=str)}\n\n"
-            f"Plan:\n{json.dumps(state.get('plan', []), default=str)[:6000]}\n\n"
+            f"Incident:\n{event_brief(event)}\n\nRoot cause:\n{json.dumps(clean_root_cause(rc), default=str)}\n\n"
+            f"Plan:\n{json.dumps(clean_value(plan), default=str)[:6000]}\n\n"
             f"Evidence:\n{evidence_text(state.get('evidence', []), 6000, include_data=False)}",
             role="action_reviewer",
             purpose="review_plan",
@@ -109,4 +116,4 @@ def make_action_review_node(cfg: dict, knowledge, pack):
                                f"LLM reviewer on {decision['action_type']}: approve={item.approve} {item.concern}".strip())  # fmt: skip
         return {"decisions": decisions, "notes": notes}
 
-    return node
+    return step

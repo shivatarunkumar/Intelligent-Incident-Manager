@@ -21,7 +21,7 @@ Every failed or rejected ingestion job publishes an error event to Pub/Sub topic
 ## 2. Decisions
 | Topic | Decision |
 |---|---|
-| Agent framework | **LangGraph** (`StateGraph`), one graph run per incident, SQLite checkpointer (resumable, inspectable) |
+| Agent framework | **Google ADK 2.x** (`Workflow`), one session per incident run, stored in SQLite (§26; LangGraph before 2026-12-30) |
 | LLM | Configurable per agent role in `config.yaml`: **Ollama** (local, default) or **Claude API** (`ANTHROPIC_API_KEY`). One factory (`init_chat_model`), so switching is config only. |
 | Runtime | **Local first**: `make agent-listen` on your Mac pulls `dfa-ingest-errors-sub`. Written so it can later run as a Cloud Run job unchanged. |
 | Autonomy | The agent executes **only simple non-code actions** (v1: `RETRY_FILE`). It acts automatically for transient FAILED jobs (max 2 retries per file per 24 h), otherwise only after you approve with `make agent-approve`. Code, config and data changes are always report-only. |
@@ -30,7 +30,7 @@ Every failed or rejected ingestion job publishes an error event to Pub/Sub topic
 | Code changes | **Never applied.** Proposed as a unified diff, reviewed by the code-review agent, saved for a human. |
 
 ## 3. Agents and roles
-Your six roles, mapped onto a LangGraph workflow, plus two small code-only nodes (intake and executor):
+Your six roles, mapped onto a workflow, plus two small code-only nodes (intake and executor):
 
 | Agent | Type | What it does | Tools (all read-only unless noted) |
 |---|---|---|---|
@@ -91,7 +91,7 @@ The "GCP agent" doesn't get a shell or arbitrary `gcloud`. Each operation is a t
      record → file_audit.agent_incidents (append-only) → ack Pub/Sub message
 ```
 
-**Failure handling.** If any node crashes, the incident is recorded with status `ERROR`, a partial report is written, and the message is **not acked**. Pub/Sub then redelivers it for another attempt. The LangGraph checkpoint lets `make agent-replay` resume or inspect the run.
+**Failure handling.** If any node crashes, the incident is recorded with status `ERROR`, a partial report is written, and the message is **not acked**. Pub/Sub then redelivers it for another attempt. `make agent-replay` investigates it again from the start; the ADK session keeps the steps of the failed run for inspection.
 
 ## 5. Shared state (what flows through the graph)
 ```python
@@ -224,7 +224,7 @@ domain: dataflow_ingest
 - **Make targets:**
   | Target | Action |
   |---|---|
-  | `make agent-venv` | Separate venv for df-agent (LangGraph and the Google clients don't mix with the Beam pins) |
+  | `make agent-venv` | Separate venv for df-agent (ADK and the Google clients don't mix with the Beam pins) |
   | `make agent-listen` | Long-running listener, one incident at a time, Ctrl-C to stop |
   | `make agent-once` | Process at most one pending error event, then exit |
   | `make agent-approve INCIDENT=…` | Shows the incident's pending non-code actions (v1: `RETRY_FILE`), asks you to confirm each, executes them via the executor, records `APPROVED_BY_HUMAN` |
@@ -295,22 +295,22 @@ Switching to Claude later: set `ANTHROPIC_API_KEY`, change `provider: anthropic`
 ## 17. Running it (v1)
 ```bash
 make gcs-setup              # creates the dfa-agent SA, its IAM, file_audit.agent_incidents; lets your gcloud user impersonate it
-make agent-venv             # .venv-agent (LangGraph, Google clients, reportlab, …)
+make agent-venv             # .venv-agent (Google ADK, Google clients, reportlab, …)
 make agent-test             # policy matrix, signatures, brain coverage, graph scenarios (no GCP, no LLM)
 make agent-brain-sync       # copy BQ schemas into brain/schemas + brain consistency check
 ollama serve                # in another terminal, if Ollama isn't already running (model: llama3.2)
 make agent-replay JOB_ID=<a FAILED or REJECTED job_id>   # investigate an existing job without Pub/Sub
 make agent-listen           # handle new error events as they arrive (Ctrl-C to stop)
 make agent-approve INCIDENT=<job_id>                     # approve pending retries for an incident
-make agent-graph            # draw the LangGraph workflow → df-agent/graph.mmd (offline; PNG=1 also renders graph.png via mermaid.ink)
+make agent-graph            # draw the agent workflow → df-agent/graph.mmd (PNG=1 also renders graph.png locally with mermaid-cli, needs Node.js)
 ```
-`agent-graph` compiles the real graph with the configured domain pack (GCP clients are lazy, so no GCP calls) and exports it with LangGraph's `get_graph().draw_mermaid()`. Every conditional edge in `graph.py` declares its possible targets (`path_map`) so the drawing shows the real branches, not an edge to every node. View `graph.mmd` in VS Code's Mermaid preview or paste it into https://mermaid.live.
+`agent-graph` builds the real workflow with the configured domain pack (GCP clients are lazy, so no GCP calls) and `workflow.to_mermaid()` draws its real nodes, edges and route names. View `graph.mmd` in VS Code's Mermaid preview or paste it into https://mermaid.live.
 Outputs: `df-agent/actions/<job_id>/` (`report.pdf`, `report.md`, `evidence.json`, `review.md`, `state.json`, `proposed.patch` when patches are enabled), plus one row per run in `file_audit.agent_incidents`. `actions/` and `.state/` are git-ignored.
 
 **Code map:**
 | Path | What |
 |---|---|
-| `incident_core/graph.py` | LangGraph wiring: intake, gatherers, investigator, planner, code review, action review, executor, report, record |
+| `incident_core/workflow.py` | ADK workflow: intake, gatherers, investigator, planner, code review, action review, executor, report, record |
 | `incident_core/agents/` | gatherer (generic tool-loop agent), investigator, planner, reviewers |
 | `incident_core/policy.py` | deterministic policy engine (`brain/policies.yaml`) |
 | `incident_core/signatures.py` | rule-based root-cause hints (`brain/signatures.yaml`) |
@@ -632,3 +632,166 @@ UI: Actions tab shows the diff, the files, the review and `git apply` result, Co
 is the job id.
 Model quality matters: llama3.2 often can't produce valid edits (the proposal is then left as a description, with the
 reason in the trace); point `llm.roles.code_writer` at Claude for reliable patches.
+
+## 26. Migration from LangGraph to Google ADK (implemented 2026-12-30, not yet run)
+
+**Goal:** every agent, LLM call, tool call and the workflow itself run on Google ADK. LangGraph and LangChain are removed
+completely. What the agent decides, records and shows in the UI stays the same.
+
+**Version:** `google-adk` 2.x (2.17.1 is current; needs Python 3.11+, we use 3.12). We build on its graph `Workflow`.
+`SequentialAgent`, `ParallelAgent` and `LoopAgent` are deprecated in 2.x, so they are not used.
+
+### 26.1 Mapping
+| Today (LangGraph / LangChain) | ADK |
+|---|---|
+| `StateGraph` in `graph.py` | `Workflow(name="sherlock", edges=[...])` in `workflow.py` |
+| Conditional edges | Nodes return `Event(route=...)`; the edges map each route to a node |
+| Parallel gatherers + fan-in edge | Fan-out edges + `JoinNode` |
+| Investigator → gatherers loop | Routed cycle, same `evidence_rounds` limit |
+| `IncidentState`, with `operator.add` for evidence and notes | ADK session state. ADK has no reducers, so gatherers return their evidence as node output and one step after the join appends it, in fixed order (evidence ids stay stable) |
+| LLM roles through `init_chat_model` + `with_structured_output` | One `LlmAgent` per role with `output_schema`, run from its node with `ctx.run_node()` |
+| `bind_tools` loop in the gatherers | `LlmAgent` with ADK tools built from each `ToolSpec` |
+| Tool budget in the loop | `before_tool_callback` counts calls; `before_model_callback` ends the run once the budget is used. The duplicate check and evidence recording stay in the gatherer |
+| LLM tracing | Still in `structured()`; `before_model_callback` / `after_model_callback` for the tool loop |
+| `SqliteSaver` (`checkpoints.sqlite`) | `SqliteSessionService` (`.state/sessions.sqlite`), one session per run |
+| `graph.invoke()` | ADK `Runner`; `run_incident()` stays synchronous for the CLI |
+| `get_graph().draw_mermaid()` | Mermaid text generated from the workflow's own edge list |
+
+### 26.2 What is an LLM agent and what is code
+| Node | Type |
+|---|---|
+| `audit_agent`, `gcp_agent` | Default lookups in code, then an `LlmAgent` with tools for extra lookups |
+| `investigator`, `action_planner` (+ `code_writer`), `code_reviewer`, `action_reviewer` | Code node that prepares the facts, runs its `LlmAgent`, then applies the guards |
+| `intake`, `log_analyst`, `executor`, `report_writer`, `record`, `close_no_incident` | Code only (ADK function nodes) |
+
+The rules that keep a small model honest do not move into prompts: signatures, live verification, consistency guards, the
+policy engine and edit validation stay in code. An LLM still cannot approve an action, only downgrade it.
+
+### 26.3 Models
+`config.yaml` keeps `provider` per role: `ollama` (through ADK's `LiteLlm`, `ollama_chat/<model>`), `anthropic` (ADK's
+`AnthropicLlm`) and `none` (rules only). New: `gemini`. An invalid structured answer is retried once with the validation
+error, then falls back to the deterministic result, as today.
+
+### 26.4 Unchanged
+`knowledge/`, `domains/`, policy, signatures, error digest, reports, artifacts, Postgres store, `agent_events`, the API, the
+UI, and every CLI command and make target. Node names stay the same, because the live monitor draws them by name.
+Approvals stay on the Postgres + CLI path rather than ADK's human-input pause: a decision can come days later, and the
+policy is re-checked with fresh facts at that moment.
+
+### 26.5 Evals
+The recorded cases stay as they are. `agent-eval` runs them through the ADK log analyst and investigator and scores the
+root-cause category. ADK's own evaluators score response text and tool trajectories, which is not what we measure.
+
+### 26.6 Files
+| File | Change |
+|---|---|
+| `incident_core/graph.py` | Renamed to `workflow.py` (steps, edges, sessions, diagram) |
+| `incident_core/llm.py` | Rewritten: model factory, structured answers, tool-calling agent, `ToolSpec` → ADK tool |
+| `incident_core/adk.py` | New: step function → traced workflow node, state merging, running a workflow |
+| `incident_core/agents/*.py` | Nodes become async and call `LlmAgent`s; the decision logic is untouched |
+| `incident_core/state.py` | Removed: the state is the ADK session state |
+| `incident_core/runner.py`, `evals.py` | Adapted to ADK sessions and the ADK runner |
+| `requirements.txt` | Remove `langgraph*`, `langchain*`; add `google-adk`, `litellm`, `anthropic` |
+| `tests/` | Same scenarios and assertions through the ADK runner, plus a scripted fake model for the tool loop and invalid-output retry |
+| `README.md`, `project.md`, `config.yaml` | Wording, model examples |
+
+### 26.7 Risks
+- **Blocking calls:** ADK runs plain functions on its event loop, and our GCP clients block. Nodes run them in threads;
+  otherwise the "parallel" gatherers would run one after the other.
+- **llama3.2 tool calling:** ADK's docs warn that this model tends to loop on tool calls. The existing budget
+  (`gatherer_extra_tool_calls`) becomes a hard stop in the callback.
+- **One event loop per process:** model clients keep connections tied to their event loop, so `adk.py` reuses one loop for
+  every incident instead of starting a new one each time.
+- **`litellm` version:** ADK supports only versions below 1.106.3, so `requirements.txt` pins it. Raise it together with ADK.
+- **Old checkpoints:** `checkpoints.sqlite` is not converted. Incident history is in Postgres and is unaffected.
+
+### 26.8 Done when
+1. `make agent-test` passes with the scenario assertions unchanged.
+2. `make agent-eval` still gives CONFIG for case ba0fbdb5.
+3. `make agent-replay` on a past incident gives the same category and actions, and shows in the live monitor.
+4. No `langgraph` or `langchain` left in code or requirements.
+
+## 27. LLM guardrails for sensitive data (2026-12-30, implemented, not yet run)
+
+### 27.1 Goal and decisions
+The pipeline carries banking customer data, and people sometimes log database passwords. Rules:
+1. No customer data, password or other secret is sent to an LLM.
+2. Every LLM call is checked before it is sent and after it answers, and leaves an audit record.
+3. The investigation stays accurate: only the log entry that holds sensitive data is withheld, never the whole log.
+
+| Question | Decision |
+|---|---|
+| Review of LLM calls | Automatic, with a full audit |
+| Withheld log entry | Replaced by a structural stub |
+| Presidio (names in free text) | Not used |
+| Hosted models (Claude, Gemini) | Allowed. The guard applies to them the same way; the audit shows local or hosted |
+| Stored files and database | Not cleaned: evidence, reports and the UI keep the original values |
+
+### 27.2 Where data could reach an LLM before this
+| Path | Finding |
+|---|---|
+| `get_validation_results` | Failed checks carry **sample customer rows** (`details.samples`). Evidence of incident 1a6ba5b3 has 5 email addresses in `audit-2`. |
+| Gatherer tool loop | The model got up to 2,000 characters of **raw tool output**, including those rows, when the investigator asked for more. |
+| Error digest, summaries, root cause | Built from exception text, which can quote a value or a connection string. Used by five agents. |
+| Retry prompt | Repeats the validation error, which can quote the previous answer. |
+| Repo files | The code writer sends up to 4 source files; files were skipped by name, not by content. |
+
+### 27.3 Flow
+```
+ evidence (raw) ──▶ prompt text ──▶ [1 Withhold entry] ──▶ [2 Input gate] ──▶ LLM ──▶ [3 Output gate] ──▶ step
+      │                                                          │                          │
+      └──▶ log analyst (rules, no LLM): reads the raw text       └── every call ──▶ [4 Audit: llm_calls]
+```
+
+### 27.4 Layer 1: withhold the sensitive entry (`incident_core/guard.py`)
+Runs whenever evidence, the event, the digest or the root cause is turned into prompt text. The unit is one log entry, one
+timestamped record inside an Airflow task log (a traceback belongs to its record), or one field of an audit row. The stub:
+```
+[withheld: PASSWORD | 2026-11-17T16:02:52 | ERROR | exception: OperationalError | at: pipeline/db.py:88 in connect | says: authentication failed]
+```
+Often the failing log is the one with the sensitive value, so dropping it silently would hide the cause. The stub's fields
+come from fixed patterns and a fixed list of error phrases, never from free text. The log analyst uses rules, not an LLM,
+so signatures, digest and live verification still use the full entry.
+
+### 27.5 What is detected
+| Type | Examples |
+|---|---|
+| `PASSWORD` | `password=`, `DB_PASS:`, `PGPASSWORD=`, `"db_password": "…"`, `--password x`, `mysql -p…`, `IDENTIFIED BY '…'`, `user:pass@host` in any URL (also JDBC and Oracle) |
+| `SECRET` | API keys, client secrets, bearer/basic headers, JWTs, private keys, Google/AWS/GitHub/Slack/Anthropic key formats |
+| `EMAIL`, `PHONE`, `CARD`, `IBAN`, `UK_NI_NUMBER`, `US_SSN`, `BANK_ACCOUNT` | cards use the Luhn check, IBANs mod 97 |
+| `CUSTOMER_FIELD` | a value next to a column in `guardrails.sensitive_columns` (`first_name`, `email`, …) |
+| `CUSTOMER_ROW` | a raw CSV row, or any field in `guardrails.always_withhold` (`samples`, …) |
+| `PROMPT_INJECTION` | "ignore previous instructions" and similar inside a log |
+
+Already masked values (`***`, `<redacted>`, `${DB_PASSWORD}`), service accounts and incident ids are not findings. Source
+code is scanned for literal secrets only (`password=settings.password` is fine). `custom_patterns` in `config.yaml` adds
+your own, e.g. an internal customer number format.
+
+### 27.6 Layer 2: input gate (`GuardedModel`)
+Every agent gets its model through `llm._agent()`, which wraps it. The wrapper sees the final request, including retries and
+tool results: it scans every line again, replaces a line that still has a finding, and blocks the call if anything remains.
+It also limits calls per incident, prompt size and time. **It fails closed:** if the check itself errors, nothing is sent
+and the step uses its rules-only result.
+
+### 27.7 Layer 3: output gate
+- An answer with sensitive data or a secret is rejected and retried once, then the rules-only result is used.
+- Steps with destructive commands (`DROP TABLE`, `gsutil rm`, `terraform destroy`, granting Owner) are removed.
+- Resources named in the answer but not in the prompt are noted in the trace (possible invention).
+- Tool calls chosen by the model may only use ids that appear in this incident's event or evidence.
+- The action reviewer no longer gets the code patch; the code reviewer does.
+
+### 27.8 Layer 4: audit and UI
+Table `llm_calls` (migration 003), one row per attempt, also in `details/llm_calls.jsonl`: role, purpose, model, local or
+hosted, verdict (`ALLOWED`, `WITHHELD`, `BLOCKED`, `OUTPUT_REJECTED`, `FAILED`), finding types and counts, the prompt as
+sent, and the answer. A blocked prompt or rejected answer is not stored. Incident page: **Guardrails** tab. Live monitor: a
+shield with the number of withheld entries on each step.
+
+### 27.9 Done when
+1. `make agent-test` passes: planted passwords, emails, cards and rows never reach the fake model.
+2. `make agent-eval` gives the same root causes as before.
+3. A replay shows its calls in the Guardrails tab.
+
+### 27.10 Limits
+Detection cannot promise zero. A bare name or an address in free text, or a password written with no label ("I used
+hunter2"), is not recognised. With a hosted model, whatever slips through leaves the company, so a local model is still the
+safest choice for real customer data. Stored evidence keeps raw values, and the IIM API has no login.

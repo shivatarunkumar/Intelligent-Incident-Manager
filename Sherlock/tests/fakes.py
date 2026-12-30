@@ -1,8 +1,14 @@
 """In-memory DomainPack built on the real dataflow_ingest event/actions logic, with fake tools and executor."""
 
+from google.adk import Workflow
+from google.adk.models import BaseLlm, LlmResponse
+from google.genai import types
+
 from domains.dataflow_ingest.event import normalize
 from domains.dataflow_ingest.pack import DataflowIngestPack
+from incident_core import adk
 from incident_core.domain import Gatherer, ToolSpec
+from incident_core.llm import AgentModel
 from incident_core.store import CompositeStore, LocalIncidentStore
 
 QUOTA_ERROR = ("Failed to start the launcher VM, launcher-2026101809535717354824198720807966, because of status code: "
@@ -189,6 +195,33 @@ RuntimeError: apitools.base.py.exceptions.HttpForbiddenError: HttpError accessin
 WORKFLOW_FAILED = ("Workflow failed. Causes: S56:LoadToTargetTable/WriteToBigQuery/BigQueryBatchFileLoads/"
                    "ReshuffleBeforeLoadWithTempTables/ReshufflePerKey/GroupByKey/Read+LoadToTargetTable/WriteToBigQuery "
                    "failed., A work item was attempted 4 times without success.")  # fmt: skip
+
+
+class ScriptedLlm(BaseLlm):
+    """An ADK model that returns queued replies in order: text, or a list of (tool name, args) calls."""
+
+    model: str = "scripted"
+    replies: list = []
+    prompts: list = []  # the last message of every request
+
+    async def generate_content_async(self, llm_request, stream=False):
+        last = llm_request.contents[-1].parts[-1]
+        self.prompts.append(last.text or str(last.function_response.response))
+        reply = self.replies.pop(0)
+        if isinstance(reply, str):
+            parts = [types.Part(text=reply)]
+        else:
+            parts = [types.Part(function_call=types.FunctionCall(name=n, args=a)) for n, a in reply]
+        yield LlmResponse(content=types.Content(role="model", parts=parts))
+
+
+def scripted(*replies) -> AgentModel:
+    return AgentModel(ScriptedLlm(replies=list(replies), prompts=[]))
+
+
+def run_step(fn, state: dict = None) -> dict:
+    """Runs one step function (`async def fn(ctx, state)` or `def fn(state)`) in an ADK workflow; returns the state."""
+    return adk.run(Workflow(name="test", edges=[("START", adk.step("step", fn))]), state or {})
 
 
 def local_store(cfg):

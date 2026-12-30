@@ -13,6 +13,7 @@ from app import artifacts, db
 from app.approvals import run_approval
 from app.config import get_settings
 from app.live import STATUS_SQL, hub
+from app.timeline import build_timeline
 
 router = APIRouter(prefix="/api")
 
@@ -119,6 +120,10 @@ async def get_incident(incident_id: str):
     incident["runs"] = await db.fetch_all(
         """SELECT id, status, category, confidence, executed_actions, executed_retry_count, actor, created_at
            FROM incident_runs WHERE incident_id = %s ORDER BY created_at DESC""", (incident_id,))
+    intake = await db.fetch_all(
+        """SELECT ts, kind, message FROM agent_events
+           WHERE incident_id = %s AND node = 'intake' AND kind IN ('start', 'decision') ORDER BY id""", (incident_id,))
+    incident["timeline"] = build_timeline(incident, incident["runs"], incident["approvals"], intake)
     return incident
 
 
@@ -126,6 +131,12 @@ async def get_incident(incident_id: str):
 async def incident_events(incident_id: str, after_id: int = 0):
     return await db.fetch_all("SELECT * FROM agent_events WHERE incident_id = %s AND id > %s ORDER BY id",
                               (incident_id, after_id))  # fmt: skip
+
+
+@router.get("/incidents/{incident_id}/llm-calls")
+async def incident_llm_calls(incident_id: str):
+    """Audit of the incident's LLM calls: what was sent, what was withheld, what was blocked (project.md §7c)."""
+    return await db.fetch_all("SELECT * FROM llm_calls WHERE incident_id = %s ORDER BY id", (incident_id,))
 
 
 @router.get("/applications/{app_id}/runs")

@@ -8,6 +8,7 @@ import pytest
 from incident_core.agents.coder import (CodeChangeOut, FileEdit, apply_edits, candidate_files,
                                         propose_code_change)
 from incident_core.agents.reviewers import git_apply_check
+from tests.fakes import run_step, scripted
 
 PIPELINE = '''import apache_beam as beam
 
@@ -86,32 +87,19 @@ def test_invalid_edits_are_rejected(repo, edit, reason):
     assert diff == "" and reason in " ".join(problems)
 
 
-class FakeLLM:
-    """Returns the queued structured outputs in order (like a model correcting itself after feedback)."""
-
-    model = "fake-coder"
-
-    def __init__(self, outputs):
-        self.outputs = list(outputs)
-        self.prompts = []
-
-    def with_structured_output(self, schema):
-        return self
-
-    def invoke(self, messages):
-        self.prompts.append(messages[-1].content)
-        return self.outputs.pop(0)
-
-
 def test_proposal_retries_with_feedback_until_the_edit_is_valid(repo):
     bad = CodeChangeOut(explanation="x", edits=[FileEdit(path="dataflow-job/pipeline/pipeline.py",
                                                          find="does not exist", replace="y")])
     good = CodeChangeOut(explanation="Decode lines as Latin-1 when they are not UTF-8.", edits=[
         FileEdit(path="dataflow-job/pipeline/transforms/parse.py", find="        yield line.split(\",\")",
                  replace="        yield line.strip().split(\",\")")])
-    llm = FakeLLM([bad, good])
+    llm = scripted(bad.model_dump_json(), good.model_dump_json())
     state = {"root_cause": {"category": "CODE_BUG", "summary": "UnicodeDecodeError"}, "evidence": []}
-    result = propose_code_change(llm, repo, state, {"description": "fix encoding"}, RUNBOOK)
+
+    async def propose(ctx, state):
+        return {"result": await propose_code_change(ctx, llm, repo, state, {"description": "fix encoding"}, RUNBOOK)}
+
+    result = run_step(propose, state)["result"]
     assert result["files"] == ["dataflow-job/pipeline/transforms/parse.py"]
     assert "+        yield line.strip().split(\",\")" in result["patch"]
-    assert "YOUR PREVIOUS EDITS WERE REJECTED" in llm.prompts[1] and "not found" in llm.prompts[1]
+    assert "YOUR PREVIOUS EDITS WERE REJECTED" in llm.model.prompts[1] and "not found" in llm.model.prompts[1]

@@ -20,6 +20,10 @@ HEARTBEAT_S = 30
 _MAX_QUEUE = 5000
 
 
+def _pg_text(value):
+    return value.replace("\x00", "") if value else value  # Postgres text cannot hold NUL
+
+
 class LiveEvents:
     def __init__(self, db, app_id: str):
         self.db = db
@@ -43,6 +47,10 @@ class LiveEvents:
     def emit(self, incident_id: str, record: dict) -> None:
         """Called by the tracer for every step (any thread)."""
         self._put(("event", incident_id, record))
+
+    def llm_call(self, incident_id: str, record: dict) -> None:
+        """Audit record of one model call (incident_core/guard.py)."""
+        self._put(("llm_call", incident_id, record))
 
     def status(self, state: str, incident_id: str = None) -> None:
         self.state, self.incident_id = state, incident_id
@@ -78,6 +86,8 @@ class LiveEvents:
             try:
                 if item[0] == "event":
                     self._insert_event(item[1], item[2])
+                elif item[0] == "llm_call":
+                    self._insert_llm_call(item[1], item[2])
                 elif item[0] == "status":
                     self._write_status()
                 elif item[0] == "prune":
@@ -91,6 +101,16 @@ class LiveEvents:
             "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (self.app_id, incident_id, r["ts"], r.get("elapsed_s"), r.get("node"), r.get("kind"), r.get("message"),
              r.get("duration_s"), jsonb(r.get("data"))),
+        )  # fmt: skip
+
+    def _insert_llm_call(self, incident_id: str, r: dict) -> None:
+        self.db.execute(
+            """INSERT INTO llm_calls (app_id, incident_id, ts, role, purpose, model, hosted, verdict, reason, findings, withheld,
+                                      prompt_chars, prompt_sha256, prompt, response, duration_s)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+            (self.app_id, incident_id, r["ts"], r["role"], r["purpose"], r["model"], r["hosted"], r["verdict"], r["reason"],
+             jsonb(r["findings"]), r["withheld"], r.get("prompt_chars"), r.get("prompt_sha256"), _pg_text(r["prompt"]),
+             _pg_text(r["response"]), r["duration_s"]),
         )  # fmt: skip
 
     def _write_status(self) -> None:

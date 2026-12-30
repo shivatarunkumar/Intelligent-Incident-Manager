@@ -5,7 +5,7 @@ domain: dataflow_ingest
 knowledge_dir: knowledge
 # Incident files (report.pdf, change.md, details/): a local folder, or gs://bucket/prefix (see incident_core/artifacts.py).
 actions_dir: "${ACTIONS_PATH:-actions}"
-state_dir: .state                     # LangGraph SQLite checkpoints + local incident log
+state_dir: .state                     # ADK sessions (sessions.sqlite) + local incident log
 
 # The application this agent reports for in the IIM UI (it registers itself on start).
 app:
@@ -20,15 +20,26 @@ live_events_retention_days: 30
 pipeline_repo: "${DFA_PIPELINE_REPO}"
 
 llm:
-  # provider: ollama | anthropic | none   ("none" = rules-only mode, no LLM calls)
+  # provider: ollama | anthropic | gemini | none   ("none" = rules-only mode, no LLM calls)
   default: {provider: ollama, model: "llama3.2", base_url: "${OLLAMA_BASE_URL:-http://localhost:11434}", temperature: 0}
   roles: {}
-  # Once ANTHROPIC_API_KEY is set, e.g.:
+  # Per-role overrides, once ANTHROPIC_API_KEY (or GOOGLE_API_KEY for gemini) is in .env, e.g.:
   # roles:
-  #   investigator:   {provider: anthropic, model: "claude-sonnet-5-5"}
-  #   action_planner: {provider: anthropic, model: "claude-sonnet-5-5"}
-  #   code_reviewer:  {provider: anthropic, model: "claude-opus-5-5"}
-  #   code_writer:    {provider: anthropic, model: "claude-opus-5-5"}   # real code changes (§25): use a strong model
+  #   investigator:   {provider: anthropic, model: "claude-sonnet-5-6"}
+  #   action_planner: {provider: gemini, model: "gemini-flash-latest"}
+  #   code_reviewer:  {provider: anthropic, model: "claude-opus-5-6"}
+  #   code_writer:    {provider: anthropic, model: "claude-opus-5-6"}   # real code changes (§25): use a strong model
+
+# LLM guardrails (df-agent.md §27). Passwords, secrets, cards, IBANs, emails and phone numbers are always detected.
+guardrails:
+  # A value next to one of these columns is customer data. Add your own; nothing in this list is sent to an LLM.
+  sensitive_columns: [first_name, last_name, full_name, email, phone, username, date_of_birth, dob, address_line, street,
+                      postcode, account_number, sort_code, iban, card_number, national_insurance]
+  always_withhold: [samples, sample_rows, raw_line]   # evidence fields that hold raw file rows
+  custom_patterns: {}                 # NAME: 'regex', e.g. CUSTOMER_REF: '\bCR-\d{8}\b'
+  max_calls_per_incident: 40
+  max_prompt_chars: 200000
+  timeout_s: 600                      # per call; large prompts are slow on a local model
 
 logging:
   level: INFO                         # DEBUG adds library logs

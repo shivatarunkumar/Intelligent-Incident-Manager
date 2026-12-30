@@ -5,6 +5,7 @@ Sherlock validates them against the real files and builds the git-style diff its
 """
 
 import ast
+import asyncio
 import difflib
 import json
 import re
@@ -13,6 +14,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from incident_core.agents.common import evidence_text
+from incident_core.guard import clean_root_cause, clean_text
 from incident_core.llm import structured
 from incident_core.trace import tracer
 
@@ -236,29 +238,32 @@ SYSTEM = (
 )
 
 
-def propose_code_change(llm, root: Path, state: dict, action: dict, runbook_text: str, attempts: int = 2,
-                        ignore: set = frozenset()):
+async def propose_code_change(ctx, llm, root: Path, state: dict, action: dict, runbook_text: str, attempts: int = 2,
+                              ignore: set = frozenset()):
     """Returns {patch, explanation, files, considered} or {problems, considered} when no valid change came back."""
     rc = state["root_cause"]
     evidence = state.get("evidence", [])
     texts = [runbook_text, action.get("description") or "", "\n".join(action.get("steps") or []),
              rc.get("summary") or "", rc.get("digest_text") or "",
              json.dumps([e.get("data") for e in evidence], default=str)]  # fmt: skip
-    considered = candidate_files(root, texts, ignore=ignore)
+    considered = await asyncio.to_thread(candidate_files, root, texts, ignore=ignore)
     if not considered:
         tracer().event("action_planner", "note", "code change: no candidate files found in the pipeline repo")
         return {"problems": ["no candidate files found in the repository"], "considered": []}
     tracer().event("action_planner", "tool", f"code change: reading {[f for f, _ in considered]}",
                    files=[{"path": f, "why": why} for f, why in considered])  # fmt: skip
 
-    blocks = []
+    blocks, checked = [], set()  # source code is checked for literal secrets here; the gate then trusts these exact lines
+    safe = clean_root_cause(rc)
     for rel, why in considered:
         content = (root / rel).read_text(errors="replace")
         if len(content) > MAX_FILE_CHARS:
             content = content[:MAX_FILE_CHARS] + "\n# … (truncated)\n"
+        content = clean_text(content, code=True)
+        checked.update(content.split("\n"))
         blocks.append(f"### {rel}   (why: {why})\n```\n{content}\n```")
-    user = (f"ROOT CAUSE: {rc.get('category')}: {rc.get('summary')}\n\n"
-            f"ERROR DIGEST:\n{rc.get('digest_text') or 'none'}\n\n"
+    user = (f"ROOT CAUSE: {rc.get('category')}: {safe.get('summary')}\n\n"
+            f"ERROR DIGEST:\n{safe.get('digest_text') or 'none'}\n\n"
             f"PROPOSED ACTION: {action.get('description')}\n\n"
             f"RUNBOOK:\n{runbook_text[:4000]}\n\n"
             f"EVIDENCE (summaries):\n{evidence_text(evidence, 3000, include_data=False)}\n\n"
@@ -267,7 +272,8 @@ def propose_code_change(llm, root: Path, state: dict, action: dict, runbook_text
     feedback = ""
     problems = []
     for _ in range(attempts):
-        out = structured(llm, CodeChangeOut, SYSTEM, user + feedback, role="code_writer", purpose="code_change")
+        out = await structured(ctx, llm, CodeChangeOut, SYSTEM, user + feedback, role="code_writer", purpose="code_change",
+                               code=True, trusted=checked)  # fmt: skip
         if out is None or not out.edits:
             problems = problems or ["the model returned no edits"]
             break

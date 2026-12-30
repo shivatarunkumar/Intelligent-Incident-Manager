@@ -21,16 +21,19 @@ Design: [project.md](project.md) (UI, API, database) and [Sherlock/df-agent.md](
 brew install python@3.12 node postgresql@17 ollama
 brew install --cask google-cloud-sdk
 brew services start postgresql@17
+echo "export PATH=\"$(brew --prefix)/opt/postgresql@17/bin:\$PATH\"" >> ~/.zshrc && source ~/.zshrc   # psql, createdb
 ollama pull llama3.2                    # local LLM (the agent falls back to rules without it)
 ```
 Versions known to work: Python 3.12, Node 24, PostgreSQL 17.
 
 ### 2. Clone both repos side by side
-Sherlock reads the pipeline code from `../../dataflow-agent` (relative to `Sherlock/`) to propose code changes.
+The current code is on these branches; `master` only has the first commit until they are merged. Both repos are private,
+so sign in to GitHub first (`brew install gh && gh auth login`). Sherlock reads the pipeline code from `../../dataflow-agent` (relative to `Sherlock/`) to propose code changes.
 ```bash
 mkdir -p ~/workspace && cd ~/workspace
-git clone https://github.com/shivatarunkumar/dataflow-agent.git
-git clone https://github.com/shivatarunkumar/Intelligent-Incident-Manager.git
+git clone -b feat-df-airflow-new https://github.com/shivatarunkumar/dataflow-agent.git
+git clone -b feat-google-adk https://github.com/shivatarunkumar/Intelligent-Incident-Manager.git
+cd Intelligent-Incident-Manager
 ```
 
 ### 3. Google Cloud access

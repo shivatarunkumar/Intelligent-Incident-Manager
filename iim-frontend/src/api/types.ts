@@ -113,6 +113,31 @@ export interface Snapshot {
   status?: string;
 }
 
+export interface LlmCall {
+  id: number;
+  ts: string;
+  role: string;
+  purpose: string | null;
+  model: string;
+  hosted: boolean | null;
+  verdict: "ALLOWED" | "WITHHELD" | "BLOCKED" | "OUTPUT_REJECTED" | "FAILED";
+  reason: string | null;
+  findings: Record<string, number> | null;
+  withheld: number;
+  prompt_chars: number | null;
+  prompt: string | null;
+  response: string | null;
+  duration_s: number | null;
+}
+
+export interface TimelineItem {
+  key: string;
+  at: string;
+  title: string;
+  detail: string | null;
+  status: string | null;
+}
+
 export interface IncidentDetail extends IncidentSummary {
   app_id: string;
   app_name: string;
@@ -121,6 +146,7 @@ export interface IncidentDetail extends IncidentSummary {
   actions: Action[];
   approvals: Approval[];
   runs: Run[];
+  timeline: TimelineItem[];
 }
 
 export interface AgentEvent {

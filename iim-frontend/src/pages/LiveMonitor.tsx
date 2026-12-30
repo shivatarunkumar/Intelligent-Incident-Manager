@@ -12,7 +12,7 @@ import { useLiveStream } from "../api/live";
 import type { AgentEvent, AgentStatus } from "../api/types";
 import { ActivityFeed } from "../components/flow/ActivityFeed";
 import { AgentFlow } from "../components/flow/AgentFlow";
-import { deriveFlow, NODES } from "../components/flow/model";
+import { deriveFlow, nodeId, NODES } from "../components/flow/model";
 import { AgentBadge, StatusBadge } from "../components/StatusBadge";
 import { duration, human, percent, shortId, timeAgo } from "../util/format";
 
@@ -114,7 +114,7 @@ export function LiveMonitor() {
   const flow = useMemo(() => deriveFlow(shown), [shown]);
   const focus = selected ?? flow.active;
   const focusNode = NODES.find((n) => n.id === focus);
-  const focusEvents = focus ? shown.filter((e) => e.node === focus) : [];
+  const focusEvents = focus ? shown.filter((e) => nodeId(e.node) === focus) : [];
   const elapsed = shown.length ? shown[shown.length - 1].elapsed_s : null;
   const online = status?.online ?? false;
   const live = !replaying && status?.state === "INVESTIGATING" && status.incident_id === incidentId;
@@ -161,6 +161,7 @@ export function LiveMonitor() {
           <span><i className="lg active" /> Working</span>
           <span><i className="lg done" /> Done</span>
           <span><i className="lg error" /> Failed</span>
+          <span>🛡 Guardrail: entries withheld from the LLM, or calls stopped</span>
           <span className="muted">Click a step to see what it did.</span>
         </div>
       </div>

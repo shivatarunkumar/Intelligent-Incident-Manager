@@ -5,6 +5,7 @@ import type {
   Application,
   IncidentDetail,
   IncidentSummary,
+  LlmCall,
   RecentRun,
 } from "./types";
 
@@ -84,6 +85,13 @@ export const useIncident = (incidentId: string, enabled = true) =>
     queryFn: () => request<IncidentDetail>(`/api/incidents/${encodeURIComponent(incidentId)}`),
     refetchInterval: 15000,
     enabled: enabled && !!incidentId,
+  });
+
+export const useLlmCalls = (incidentId: string) =>
+  useQuery({
+    queryKey: ["llm-calls", incidentId],
+    queryFn: () => request<LlmCall[]>(`/api/incidents/${encodeURIComponent(incidentId)}/llm-calls`),
+    refetchInterval: 15000,
   });
 
 export const useAgentStatus = (appId: string) =>
